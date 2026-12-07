@@ -1466,12 +1466,23 @@ mod sh {
     struct Pidls(Vec<*mut ITEMIDLIST>);
     impl Drop for Pidls { fn drop(&mut self) { for p in &self.0 { unsafe { CoTaskMemFree(Some(*p as *const c_void)) }; } } }
 
-    /// A shell UI object (IContextMenu, IDataObject...) for items that all live in one folder.
+    /// Shell menus, clipboard and drag data all use the same item binding.
     fn ui<T: Interface>(h: HWND, paths: &[PathBuf]) -> Result<T> {
+        selection_ui(h, paths, super::desk())
+    }
+
+    fn selection_ui<T: Interface>(h: HWND, paths: &[PathBuf], desktop: bool) -> Result<T> {
         unsafe {
             let mut abs = Pidls(vec![]);
             for p in paths {
                 abs.0.push(SHGetIDListFromObject(&item(p)?)?);
+            }
+            if desktop && paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
+                // User and Public Desktop files have different filesystem parents. Binding a Public Desktop
+                // child ID to the first item's folder can target another file with the same name.
+                // Full PIDLs remain relative to their common virtual Desktop parent.
+                let ids: Vec<*const ITEMIDLIST> = abs.0.iter().map(|p| p.cast_const()).collect();
+                return SHGetDesktopFolder()?.GetUIObjectOf(h, &ids, None);
             }
             let parent: IShellFolder = SHBindToParent(abs.0[0], None)?;
             let kids: Vec<*const ITEMIDLIST> = abs.0.iter().map(|&p| ILFindLastID(p) as *const _).collect();
@@ -1594,6 +1605,34 @@ mod sh {
             }
             DestroyMenu(menu)?;
             Ok(None)
+        }
+    }
+
+    #[test]
+    fn mixed_desktop_selection_keeps_same_named_files_distinct() {
+        use std::fs;
+
+        init();
+        let root = std::env::temp_dir().join(format!("rx-mixed-desktop-{}", std::process::id()));
+        let mut paths = [root.join("user").join("same.txt"), root.join("public").join("same.txt")];
+        for path in &paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"desktop selection fixture").unwrap();
+        }
+        unsafe {
+            let data: IDataObject = selection_ui(HWND::default(), &paths, true).unwrap();
+            let mut selected = hdrop_paths(&data).unwrap();
+            selected.sort();
+            let cm: IContextMenu = selection_ui(HWND::default(), &paths, true).unwrap();
+            let menu = CreatePopupMenu().unwrap();
+            let loaded = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+            let menu_items = GetMenuItemCount(Some(menu));
+            DestroyMenu(menu).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            paths.sort();
+            assert_eq!(selected, paths);
+            loaded.ok().unwrap();
+            assert!(menu_items > 0);
         }
     }
 
