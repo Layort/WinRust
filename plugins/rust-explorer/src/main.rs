@@ -585,6 +585,7 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
 /// "Hide desktop icons" is a marker file, so it survives restarts.
 fn icons_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"WinRust\desktop-icons-hidden.txt") }
 fn small_marker() -> PathBuf { icons_marker().with_file_name("small-icons") }
+fn desktop_menu_theme() -> PathBuf { icons_marker().with_file_name("desktop-menu-theme.txt") }
 fn desktop_scale_file() -> PathBuf { icons_marker().with_file_name("desktop-scale.txt") }
 fn desktop_scale() -> u32 {
     fs::read_to_string(desktop_scale_file()).ok().and_then(|s| s.trim().parse::<u32>().ok())
@@ -703,6 +704,9 @@ unsafe fn bg_menu(h: HWND) {
         menu::item(m, 12, "\u{E8A9}", lbl, false);
         let lbl = if icons_hidden() { t!("Показать значки рабочего стола", "Show desktop icons", ja: "デスクトップ アイコンを表示", pt: "Mostrar ícones da área de trabalho", zh: "显示桌面图标") } else { t!("Скрыть значки рабочего стола", "Hide desktop icons", ja: "デスクトップ アイコンを非表示", pt: "Ocultar ícones da área de trabalho", zh: "隐藏桌面图标") };
         menu::item(m, 7, "\u{E7B3}", lbl, false);
+        menu::item(m, 44, "\u{E790}", t!("Стиль WinRust для меню значков", "Use WinRust theme for icon menus",
+            ja: "アイコンのメニューに WinRust テーマを使う", pt: "Usar o tema WinRust nos menus dos ícones",
+            zh: "图标右键菜单使用 WinRust 主题"), desktop_menu_theme().exists());
     }
     menu::sep(m);
     menu::item(m, 4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新"), false);
@@ -713,6 +717,7 @@ unsafe fn bg_menu(h: HWND) {
     let dir = cur_dir();
     match id {
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
+        44 => return flip_marker(&desktop_menu_theme()),
         16 => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // the reload below lists them
         17 => open_cmd(&dir),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
@@ -1479,11 +1484,28 @@ mod sh {
         }
     }
 
-    thread_local! { static CM2: RefCell<Option<IContextMenu2>> = const { RefCell::new(None) }; }
+    enum MenuMessages {
+        Native(IContextMenu2),
+        Themed(IContextMenu3),
+    }
 
-    /// Forwards owner-draw / init-popup menu messages so submenus like "Send to" get filled in.
-    pub fn menu_msg(m: u32, wp: usize, lp: isize) -> bool {
-        CM2.with_borrow(|c| c.as_ref().is_some_and(|c| unsafe { c.HandleMenuMsg(m, WPARAM(wp), LPARAM(lp)).is_ok() }))
+    thread_local! { static MENU_MESSAGES: RefCell<Option<MenuMessages>> = const { RefCell::new(None) }; }
+
+    /// Forward popup initialization and drawing back to the Shell, including dynamic submenus.
+    /// The opt-in palette also needs the V3 result for native menu mnemonics.
+    pub fn menu_msg(m: u32, wp: usize, lp: isize) -> Option<isize> {
+        let handled = if matches!(m, super::WM_DRAWITEM | super::WM_MEASUREITEM) { 1 } else { 0 };
+        MENU_MESSAGES.with_borrow(|c| unsafe {
+            match c.as_ref()? {
+                MenuMessages::Themed(cm) => {
+                    let mut result = LRESULT(handled);
+                    cm.HandleMenuMsg2(m, WPARAM(wp), LPARAM(lp), Some(&mut result)).ok()?;
+                    Some(if handled != 0 { handled } else { result.0 })
+                }
+                MenuMessages::Native(cm) if m != super::WM_MENUCHAR => cm.HandleMenuMsg(m, WPARAM(wp), LPARAM(lp)).ok().map(|_| handled),
+                _ => None,
+            }
+        })
     }
 
     /// The real shell context menu for `paths`, so 7-Zip/Git/etc. entries show up. `extra` = our own items on top
@@ -1557,6 +1579,7 @@ mod sh {
             let hwnd = HWND(h);
             let cm: IContextMenu = ui(hwnd, paths)?;
             let menu = CreatePopupMenu()?;
+            let mut popup = super::menu::Popup::new(menu.0);
             // Shift: the extended verbs like in Explorer, "Copy as path" among them (#239)
             let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0; // VK_SHIFT
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, if shift { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL }).ok()?;
@@ -1568,15 +1591,16 @@ mod sh {
                     let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
                 }
             }
-            CM2.set(cm.cast::<IContextMenu2>().ok());
             let mut pt = POINT::default();
             GetCursorPos(&mut pt)?;
+            if super::desk() && super::desktop_menu_theme().exists() { popup.apply_shell_theme(); }
+            let themed = if super::menu::themed_shell_active() {
+                cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed)
+            } else { None };
+            MENU_MESSAGES.set(themed.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
             let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
-            CM2.set(None);
-            if extra.iter().any(|e| e.0 as i32 == id) {
-                DestroyMenu(menu)?;
-                return Ok(Some(id as u32));
-            }
+            MENU_MESSAGES.set(None);
+            if extra.iter().any(|e| e.0 as i32 == id) { return Ok(Some(id as u32)); }
             if id > 0 {
                 // ptInvoke: without it dialogs the shell opens ("Open with" > choose another app) land off screen
                 let ci = CMINVOKECOMMANDINFOEX {
@@ -1592,7 +1616,6 @@ mod sh {
                 cm.InvokeCommand(&ci as *const _ as *const CMINVOKECOMMANDINFO)?;
                 keep_on_screen(before);
             }
-            DestroyMenu(menu)?;
             Ok(None)
         }
     }
@@ -2348,8 +2371,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_DRAWITEM | WM_MEASUREITEM if menu::message(h, m, lp) => 1,
-            WM_INITMENUPOPUP if sh::menu_msg(m, wp, lp) => 0,
-            WM_DRAWITEM | WM_MEASUREITEM if sh::menu_msg(m, wp, lp) => 1,
+            WM_INITMENUPOPUP => {
+                let result = sh::menu_msg(m, wp, lp);
+                if menu::themed_shell_active() { menu::init_shell_popup(wp as HMENU); }
+                result.unwrap_or_else(|| DefWindowProcW(h, m, wp, lp))
+            }
+            WM_MENUCHAR if menu::themed_shell_active() => sh::menu_msg(m, wp, lp).filter(|&r| r != 0)
+                .or_else(|| menu::menu_char(lp as HMENU, wp as u16))
+                .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
+            WM_DRAWITEM | WM_MEASUREITEM => sh::menu_msg(m, wp, lp)
+                .unwrap_or_else(|| DefWindowProcW(h, m, wp, lp)),
             WM_NOTIFY => {
                 let nm = &*(lp as *const NMHDR);
                 let list = ST.with_borrow(|st| st.list);

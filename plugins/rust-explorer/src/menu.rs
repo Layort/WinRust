@@ -1,8 +1,8 @@
-//! The folder's own menu, painted in the window's palette (glyph, label, check mark, submenus) instead of the grey system one.
-//! Each owner-drawn item starts with an MSAAMENUINFO, so screen readers still read its label.
+//! WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it
+//! without replacing Shell command IDs or taking over extension-owned items and submenus.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::ui::{fill, font, pal, sc, text, ui_face};
-use std::cell::RefCell;
+use std::{cell::{Cell, RefCell}, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
 
 #[repr(C)]
@@ -13,17 +13,22 @@ struct Entry {
     label: Vec<u16>,
     glyph: &'static str,
     checked: bool,
+    shell: bool,
+    default: bool,
+    bitmap: HBITMAP,
+    checkmarks: [HBITMAP; 2], // unchecked, checked: borrowed from the Shell menu
     sep: bool,
     sub: bool,
 }
 
 thread_local! {
-    static ITEMS: RefCell<Vec<Box<Entry>>> = const { RefCell::new(Vec::new()) }; // alive while the menu is open
+    static ITEMS: RefCell<Vec<Box<Entry>>> = const { RefCell::new(Vec::new()) }; // alive until the menu is destroyed
+    static SHELL_ROOT: Cell<HMENU> = const { Cell::new(ptr::null_mut()) };
 }
 
 unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU) {
     let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: std::ptr::null(), label, glyph, checked, sep, sub: !sub.is_null() });
+    let mut e = Box::new(Entry { msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: ptr::null(), label, glyph, checked, shell: false, default: false, bitmap: ptr::null_mut(), checkmarks: [ptr::null_mut(); 2], sep, sub: !sub.is_null() });
     e.msaa_text = e.label.as_ptr();
     let mut mi: MENUITEMINFOW = std::mem::zeroed();
     mi.cbSize = size_of::<MENUITEMINFOW>() as u32;
@@ -66,6 +71,92 @@ pub unsafe fn track(h: HWND, m: HMENU) -> i32 {
     id
 }
 
+/// The HMENU stays alive while the Shell invokes its verb. Keep every item payload and brush alive with it.
+pub struct Popup {
+    menu: HMENU,
+    brush: Option<HBRUSH>,
+}
+
+impl Popup {
+    pub fn new(menu: HMENU) -> Self { Self { menu, brush: None } }
+
+    pub unsafe fn apply_shell_theme(&mut self) {
+        let bg = CreateSolidBrush(pal().bg);
+        if bg.is_null() { return; }
+        let info = MENUINFO {
+            cbSize: size_of::<MENUINFO>() as u32,
+            fMask: MIM_BACKGROUND,
+            hbrBack: bg,
+            ..Default::default()
+        };
+        if SetMenuInfo(self.menu, &info) != 0 {
+            self.brush = Some(bg);
+            SHELL_ROOT.set(self.menu);
+        } else {
+            DeleteObject(bg);
+        }
+    }
+}
+
+pub fn themed_shell_active() -> bool { !SHELL_ROOT.get().is_null() }
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyMenu(self.menu);
+            if let Some(bg) = self.brush {
+                DeleteObject(bg);
+                ITEMS.with_borrow_mut(Vec::clear);
+            }
+        }
+        if SHELL_ROOT.get() == self.menu { SHELL_ROOT.set(ptr::null_mut()); }
+    }
+}
+
+/// Called after the Shell's WM_INITMENUPOPUP so it can finish the menu before we restyle its ordinary rows.
+pub unsafe fn init_shell_popup(m: HMENU) {
+    if m.is_null() || m != SHELL_ROOT.get() { return; }
+    for pos in 0..GetMenuItemCount(m).max(0) as u32 {
+        let mut mi = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_ID | MIIM_DATA | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP | MIIM_CHECKMARKS,
+            ..Default::default()
+        };
+        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 { continue; }
+        // Only restyle standard rows. Owner-draw, extension data, and callback bitmaps stay with their owner.
+        if mi.fType & (MFT_OWNERDRAW | MFT_BITMAP) != 0 || mi.dwItemData != 0 { continue; }
+        let bitmaps = [mi.hbmpItem, mi.hbmpChecked, mi.hbmpUnchecked];
+        if bitmaps.into_iter().any(|b| !b.is_null() && bitmap_info(b).is_none()) { continue; }
+        let sep = mi.fType & MFT_SEPARATOR != 0;
+        if !sep && mi.cch == 0 { continue; }
+        let mut label = vec![0; mi.cch as usize + 1];
+        if !sep && GetMenuStringW(m, pos, label.as_mut_ptr(), label.len() as i32, MF_BYPOSITION) == 0 { continue; }
+        let e = Box::new(Entry {
+            msaa_sig: 0xAA0D_F00D, msaa_len: label.len() as u32 - 1, msaa_text: label.as_ptr(), label,
+            glyph: match mi.wID {
+                crate::MENU_ZIP => "\u{E8B7}",
+                crate::MENU_EXTRACT => "\u{E896}",
+                crate::MENU_PIN => "\u{E718}",
+                crate::MENU_RENAME => "\u{E8AC}",
+                crate::MENU_CMD | crate::MENU_TERM => "\u{E756}",
+                crate::MENU_CODE => "\u{E943}",
+                _ => "",
+            },
+            checked: false, shell: true, default: mi.fState & MFS_DEFAULT != 0,
+            bitmap: mi.hbmpItem,
+            checkmarks: [mi.hbmpUnchecked, mi.hbmpChecked],
+            sep, sub: !mi.hSubMenu.is_null(),
+        });
+        mi.fMask = MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP;
+        mi.fType |= MFT_OWNERDRAW;
+        mi.dwItemData = &*e as *const Entry as usize;
+        mi.hbmpItem = ptr::null_mut(); // our painter draws the original bitmap, not a second system copy
+        if SetMenuItemInfoW(m, pos, 1, &mi) != 0 {
+            ITEMS.with_borrow_mut(|v| v.push(e));
+        }
+    }
+}
+
 /// The entry behind a menu message's item data, if it is one of ours (the shell's context menu draws its own).
 fn ours<'a>(ctl: u32, data: usize) -> Option<&'a Entry> {
     if ctl != ODT_MENU {
@@ -75,7 +166,77 @@ fn ours<'a>(ctl: u32, data: usize) -> Option<&'a Entry> {
     Some(unsafe { &*p }) // boxed: stays put until `track` clears the list, after the menu is gone
 }
 
-/// WM_MEASUREITEM / WM_DRAWITEM for our items; false: not ours.
+fn parts(e: &Entry) -> (&[u16], &[u16]) {
+    let text = &e.label[..e.msaa_len as usize];
+    if let Some(i) = text.iter().position(|&ch| e.shell && ch == b'\t' as u16) {
+        (&text[..i], &text[i + 1..])
+    } else {
+        (text, &[])
+    }
+}
+
+fn accelerator(label: &[u16]) -> Option<u16> {
+    let mut chars = label.iter().copied();
+    while let Some(c) = chars.next() {
+        if c == b'&' as u16 {
+            let key = chars.next()?;
+            if key != b'&' as u16 { return Some(key); }
+        }
+    }
+    None
+}
+
+/// Native menus otherwise leave WM_MENUCHAR to the owner for themed rows with an & accelerator.
+pub unsafe fn menu_char(m: HMENU, pressed: u16) -> Option<LRESULT> {
+    let key = char::from_u32(pressed as u32)?.to_lowercase().next()?;
+    let mut hi = None;
+    let mut hits = Vec::new();
+    for pos in 0..GetMenuItemCount(m).max(0) as u32 {
+        let mut mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_DATA | MIIM_STATE, ..Default::default() };
+        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 { continue; }
+        if mi.fState & MFS_HILITE != 0 { hi = Some(pos); }
+        if mi.fState & MFS_DISABLED != 0 { continue; }
+        let Some(e) = ours(ODT_MENU, mi.dwItemData) else { continue };
+        if e.shell && accelerator(parts(e).0).and_then(|c| char::from_u32(c as u32)).and_then(|c| c.to_lowercase().next()) == Some(key) {
+            hits.push(pos);
+        }
+    }
+    match hits.as_slice() {
+        [] => None,
+        [pos] => Some((pos | MNC_EXECUTE << 16) as LRESULT),
+        _ => { let p = hits.iter().find(|&&p| hi.is_none_or(|hi| p > hi)).unwrap_or(&hits[0]); Some((p | MNC_SELECT << 16) as LRESULT) }
+    }
+}
+
+unsafe fn bitmap_info(bitmap: HBITMAP) -> Option<BITMAP> {
+    let mut b = BITMAP::default();
+    (GetObjectW(bitmap, size_of::<BITMAP>() as i32, (&mut b as *mut BITMAP).cast()) != 0).then_some(b)
+}
+
+unsafe fn bitmap_icon(dc: HDC, bitmap: HBITMAP, r: RECT) {
+    let Some(b) = bitmap_info(bitmap) else { return };
+    let src = CreateCompatibleDC(dc);
+    let old = SelectObject(src, bitmap);
+    let (w, h) = (b.bmWidth.min(sc(18)), b.bmHeight.min(sc(18)));
+    let (x, y) = ((r.left + r.right - w) / 2, (r.top + r.bottom - h) / 2);
+    if b.bmBitsPixel == 32 {
+        AlphaBlend(dc, x, y, w, h, src, 0, 0, b.bmWidth, b.bmHeight, BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8,
+        });
+    } else {
+        StretchBlt(dc, x, y, w, h, src, 0, 0, b.bmWidth, b.bmHeight, SRCCOPY);
+    }
+    SelectObject(src, old);
+    DeleteDC(src);
+}
+
+unsafe fn label_width(dc: HDC, chars: &[u16]) -> i32 {
+    let mut bounds = RECT::default();
+    DrawTextW(dc, chars.as_ptr(), chars.len() as i32, &mut bounds, DT_CALCRECT | DT_SINGLELINE);
+    bounds.right
+}
+
+/// WM_MEASUREITEM / WM_DRAWITEM for our items; false: an extension or the default window proc owns it.
 pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     if msg == WM_MEASUREITEM {
         let mi = &mut *(lp as *mut MEASUREITEMSTRUCT);
@@ -85,14 +246,20 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
             return true;
         }
         let dc = GetDC(h);
-        let f = font(14, 400, ui_face()) as HFONT;
-        let old = SelectObject(dc, f as _);
-        let mut size: SIZE = std::mem::zeroed();
-        GetTextExtentPoint32W(dc, e.label.as_ptr(), e.msaa_len as i32, &mut size);
+        let f = font(14, if e.default { 600 } else { 400 }, ui_face()) as HFONT;
+        let old = SelectObject(dc, f);
+        let (label, shortcut) = parts(e);
+        let width = if e.shell {
+            label_width(dc, label) + if shortcut.is_empty() { 0 } else { sc(24) + label_width(dc, shortcut) }
+        } else {
+            let mut extent = SIZE::default();
+            GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32, &mut extent);
+            extent.cx
+        };
         SelectObject(dc, old);
-        DeleteObject(f as _);
+        DeleteObject(f);
         ReleaseDC(h, dc);
-        (mi.itemWidth, mi.itemHeight) = ((size.cx + sc(76)) as u32, sc(34) as u32);
+        (mi.itemWidth, mi.itemHeight) = ((width + sc(76)) as u32, sc(34) as u32);
         return true;
     }
     let di = &*(lp as *const DRAWITEMSTRUCT);
@@ -107,25 +274,109 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     if di.itemState & ODS_SELECTED != 0 {
         fill(dc, RECT { left: r.left + sc(4), top: r.top + sc(1), right: r.right - sc(4), bottom: r.bottom - sc(1) }, pal().hover, sc(8));
     }
+    let disabled = di.itemState & (ODS_GRAYED | ODS_DISABLED) != 0;
+    let (label, shortcut) = parts(e);
     SetBkMode(dc, TRANSPARENT as i32);
-    let (f_txt, f_glyph) = (font(14, 400, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
-    let old = SelectObject(dc, f_glyph as _);
-    text(dc, e.glyph, RECT { left: r.left + sc(12), right: r.left + sc(36), ..r }, pal().dim, DT_CENTER);
+    let (f_txt, f_glyph) = (font(14, if e.default { 600 } else { 400 }, ui_face()) as HFONT, font(15, 400, winrust_common::style::icon_face()) as HFONT);
+    let old = SelectObject(dc, f_glyph);
+    let icon = RECT { left: r.left + sc(12), right: r.left + sc(36), ..r };
+    if !e.bitmap.is_null() { bitmap_icon(dc, e.bitmap, icon); }
+    else { text(dc, e.glyph, icon, pal().dim, DT_CENTER); }
     let right = RECT { left: r.right - sc(32), right: r.right - sc(8), ..r };
-    if e.checked {
-        text(dc, "\u{E73E}", right, pal().accent, DT_CENTER);
+    let checked = e.checked || di.itemState & ODS_CHECKED != 0;
+    let checkmark = e.checkmarks[checked as usize];
+    if !checkmark.is_null() {
+        let r = if !e.bitmap.is_null() && !e.sub && shortcut.is_empty() { right } else { icon };
+        bitmap_icon(dc, checkmark, r);
+    } else if checked {
+        text(dc, "\u{E73E}", if e.sub || !shortcut.is_empty() { icon } else { right }, pal().accent, DT_CENTER);
     }
-    if e.sub {
-        text(dc, "\u{E76C}", right, pal().dim, DT_CENTER);
+    if e.sub { text(dc, "\u{E76C}", right, pal().dim, DT_CENTER); }
+
+    SelectObject(dc, f_txt);
+    let mut bounds = RECT { left: r.left + sc(44), right: r.right - sc(30), ..r };
+    if !shortcut.is_empty() {
+        let mut sr = bounds;
+        SetTextColor(dc, pal().dim);
+        DrawTextW(dc, shortcut.as_ptr(), shortcut.len() as i32, &mut sr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        bounds.right -= label_width(dc, shortcut) + sc(12);
     }
-    SelectObject(dc, f_txt as _);
-    let label = String::from_utf16_lossy(&e.label[..e.msaa_len as usize]);
-    text(dc, &label, RECT { left: r.left + sc(44), right: r.right - sc(30), ..r }, pal().text, DT_LEFT);
+    SetTextColor(dc, if disabled { pal().dim } else { pal().text });
+    let prefix = if !e.shell { DT_NOPREFIX } else if di.itemState & ODS_NOACCEL != 0 { DT_HIDEPREFIX } else { 0 };
+    DrawTextW(dc, label.as_ptr(), label.len() as i32, &mut bounds, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix);
     SelectObject(dc, old);
-    DeleteObject(f_txt as _);
-    DeleteObject(f_glyph as _);
+    DeleteObject(f_txt);
+    DeleteObject(f_glyph);
     if e.sub {
         ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom); // keeps the system from painting its own arrow over ours
     }
     true
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn themes_standard_rows_without_replacing_shell_data_or_submenus() {
+        unsafe {
+            let m = CreatePopupMenu();
+            let sub = CreatePopupMenu();
+            let mut popup = Popup::new(m);
+            let mut label = crate::w("打开(&O)\tCtrl+O");
+            let mut flags = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING,
+                fState: MFS_DEFAULT | MFS_CHECKED,
+                wID: 12, dwTypeData: label.as_mut_ptr(), ..Default::default()
+            };
+            assert_ne!(InsertMenuItemW(m, 0, 1, &flags), 0);
+
+            flags.fMask |= MIIM_DATA | MIIM_SUBMENU;
+            flags.fState = 0;
+            flags.wID = 15;
+            flags.dwItemData = 17;
+            flags.hSubMenu = sub;
+            assert_ne!(InsertMenuItemW(m, 1, 1, &flags), 0);
+            let child = crate::w("Dynamic extension item");
+            assert_ne!(AppendMenuW(sub, MF_STRING, 21, child.as_ptr()), 0);
+            let callback = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_BITMAP | MIIM_STRING,
+                wID: 16, hbmpItem: HBMMENU_CALLBACK, dwTypeData: label.as_mut_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(InsertMenuItemW(m, 2, 1, &callback), 0);
+            assert_ne!(AppendMenuW(m, MF_OWNERDRAW, 17, 42 as *const u16), 0);
+
+            let mut item = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_DATA | MIIM_SUBMENU | MIIM_BITMAP,
+                ..Default::default()
+            };
+            init_shell_popup(m); // Unstyled by default
+            assert_ne!(GetMenuItemInfoW(m, 0, 1, &mut item), 0);
+            assert_eq!((item.fType, item.dwItemData), (MFT_STRING, 0));
+            popup.apply_shell_theme();
+            init_shell_popup(m);
+            assert_ne!(GetMenuItemInfoW(m, 0, 1, &mut item), 0);
+            assert_eq!(item.wID, 12);
+            assert_eq!(item.fType, MFT_OWNERDRAW);
+            assert_eq!(item.fState, MFS_DEFAULT | MFS_CHECKED);
+            let owned = ours(ODT_MENU, item.dwItemData).unwrap();
+            assert_eq!(String::from_utf16_lossy(parts(owned).1), "Ctrl+O");
+            assert_eq!(menu_char(m, b'o' as u16), Some((MNC_EXECUTE << 16) as isize));
+
+            assert_ne!(GetMenuItemInfoW(m, 1, 1, &mut item), 0);
+            assert_eq!((item.wID, item.fType, item.dwItemData, item.hSubMenu), (15, MFT_STRING, 17, sub));
+            assert_ne!(GetMenuItemInfoW(m, 2, 1, &mut item), 0);
+            assert_eq!((item.wID, item.fType, item.dwItemData, item.hbmpItem), (16, MFT_STRING, 0, HBMMENU_CALLBACK));
+            assert_ne!(GetMenuItemInfoW(m, 3, 1, &mut item), 0);
+            assert_eq!((item.wID, item.fType, item.dwItemData), (17, MFT_OWNERDRAW, 42));
+            init_shell_popup(sub);
+            assert_ne!(GetMenuItemInfoW(sub, 0, 1, &mut item), 0);
+            assert_eq!((item.wID, item.fType, item.dwItemData), (21, MFT_STRING, 0));
+        }
+    }
 }
