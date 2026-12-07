@@ -61,9 +61,8 @@ fn follow_wallpaper(h: HWND) {
     if WALL_STAMP.replace(Some(now.clone())).is_some_and(|old| old != now) {
         winrust_common::wallpaper::bmp(true);
         reload_wall();
-        unsafe { InvalidateRect(h, ptr::null(), 1) };
-        let list = ST.with_borrow(|st| st.list);
-        unsafe { InvalidateRect(list, ptr::null(), 1) };
+        use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE};
+        unsafe { RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN) };
     }
 }
 /// Where the file manager window was when it last closed: %APPDATA%\rust-explorer\window.txt, `max|normal left top right bottom`
@@ -1800,16 +1799,27 @@ mod desk {
     #![allow(unsafe_op_in_unsafe_fn)]
     use super::*;
     use std::{cell::Cell, collections::{HashMap, HashSet}};
-    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC, ScreenToClient};
+    use windows_sys::Win32::Graphics::Gdi::{COLOR_BACKGROUND, CreateSolidBrush, DeleteObject, FillRect, GetSysColorBrush, HDC, ScreenToClient};
 
     pub const SPAWN_WORKERW: u32 = 0x052C; // what wallpaper apps send to "Progman" to get a window behind the icons
-    const KEY: u32 = 0x0001_0001; // rgb(1, 0, 1): the list's background colour, made see-through while a live wallpaper runs
+    const KEY: u32 = 0x0001_0001; // rgb(1, 0, 1): cutouts where WorkerW content shows through
 
     thread_local! {
         static DRAG_FROM: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // our own icon drag: where it started (list coords)
         static DROP_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) }; // ...and where it was dropped (screen coords)
         static WORKERW: Cell<isize> = const { Cell::new(0) };
-        static LIVE: Cell<bool> = const { Cell::new(false) }; // a live wallpaper is running in WORKERW
+        static BACKDROP: RefCell<Backdrop> = RefCell::new(Backdrop::default());
+    }
+
+    #[derive(Default, PartialEq)]
+    struct Backdrop {
+        cutouts: Vec<[i32; 4]>, // child bounds in desktop coordinates
+        wallpaper: bool,
+    }
+
+    // Only a child covering an actual monitor is a wallpaper; small WorkerW widgets should keep their own input.
+    fn covers_monitor(child: [i32; 4], monitor: &RECT) -> bool {
+        child[0] <= monitor.left && child[1] <= monitor.top && child[2] >= monitor.right && child[3] >= monitor.bottom
     }
 
     /// The live-wallpaper window follows the desktop's size (monitors added, removed or resized).
@@ -1980,8 +1990,7 @@ mod desk {
     /// icons move by the drag distance, snapped to the grid, each to the nearest free cell. true = handled here.
     pub fn drag_end(h: HWND, list: HWND) -> bool {
         let Some(from) = DRAG_FROM.take() else { return false };
-        // normally our drop target recorded where it ended; over a live wallpaper OLE never reaches it (the wallpaper window of
-        // another process is under the pointer), so then: the pointer is over our desktop window = the drop was on the desktop
+        // If a foreign widget was under the pointer, the drop still belongs to this desktop when its root matches.
         let at = DROP_AT.take().or_else(|| unsafe {
             let mut c = POINT { x: 0, y: 0 };
             GetCursorPos(&mut c);
@@ -2042,54 +2051,101 @@ mod desk {
         WORKERW.set(ww as isize);
     }
 
-    /// Every couple of seconds: a wallpaper window inside WorkerW = live mode on, none = back to the picture.
-    pub unsafe fn check_live(list: HWND) {
+    /// Track visible WorkerW surfaces. Only their rectangles need to show through the list.
+    pub unsafe fn check_live(h: HWND, list: HWND) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         let ww = WORKERW.get() as HWND;
-        let live = !ww.is_null() && IsWindow(ww) != 0 && !GetWindow(ww, GW_CHILD).is_null();
-        if live == LIVE.replace(live) { return; }
-        // the list stays "transparent" (its background is what the desktop paints: the key colour while live, see erase()),
-        // so it keeps drawing the label shadows; the colour key then cuts the background out
-        let ex = GetWindowLongPtrW(list, GWL_EXSTYLE);
-        if live {
-            SetWindowLongPtrW(list, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
-            SetLayeredWindowAttributes(list, KEY, 0, LWA_COLORKEY);
-        } else {
-            SetWindowLongPtrW(list, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+        let mut next = Backdrop::default();
+        if !ww.is_null() && IsWindow(ww) != 0 {
+            let (vx, vy, vw, vh) = virt();
+            let monitors = super::wall::monitors(vx, vy);
+            let mut child = GetWindow(ww, GW_CHILD);
+            while !child.is_null() {
+                let mut r = RECT::default();
+                if IsWindowVisible(child) != 0 && GetWindowRect(child, &mut r) != 0 {
+                    let r = [(r.left - vx).max(0), (r.top - vy).max(0), (r.right - vx).min(vw), (r.bottom - vy).min(vh)];
+                    if r[0] < r[2] && r[1] < r[3] {
+                        next.wallpaper |= monitors.iter().any(|m| covers_monitor(r, m));
+                        next.cutouts.push(r);
+                    }
+                }
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
         }
+        if BACKDROP.with_borrow(|old| *old == next) { return; }
+        let keyed = !next.cutouts.is_empty();
+        let wallpaper = next.wallpaper;
+        let old = BACKDROP.replace(next);
+        if old.wallpaper != wallpaper && IsWindow(ww) != 0 {
+            // The surface still paints. A full-screen wallpaper must never take the desktop's blank-space input.
+            EnableWindow(ww, (!wallpaper).into());
+        }
+        let was_keyed = !old.cutouts.is_empty();
+        if was_keyed != keyed {
+            let ex = GetWindowLongPtrW(list, GWL_EXSTYLE);
+            if keyed {
+                SetWindowLongPtrW(list, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+                SetLayeredWindowAttributes(list, KEY, 0, LWA_COLORKEY);
+            } else {
+                SetWindowLongPtrW(list, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+        }
+        InvalidateRect(h, ptr::null(), 1);
         InvalidateRect(list, ptr::null(), 1);
     }
 
-    /// The desktop's background: the key colour while a live wallpaper shows through, else the picture. false = none to paint.
-    pub unsafe fn erase(dc: HDC, h: HWND) -> bool {
+    unsafe fn paint_wallpaper(dc: HDC, h: HWND) {
         let (bmp, cw, ch) = WALL.get();
-        if LIVE.get() {
-            let mut r: RECT = std::mem::zeroed();
-            GetClientRect(h, &mut r);
-            let b = CreateSolidBrush(KEY);
-            FillRect(dc, &r, b);
-            DeleteObject(b);
-        } else if bmp != 0 {
+        if bmp != 0 {
             wall::paint(dc, bmp, cw, ch);
         } else {
-            return false;
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            FillRect(dc, &r, GetSysColorBrush(COLOR_BACKGROUND));
         }
-        true
     }
 
-    /// WorkerW without a wallpaper in it shows the picture wallpaper, like the desktop behind it.
+    /// Static wallpaper (or the desktop color), with cutouts for the actual WorkerW surfaces.
+    pub unsafe fn erase(dc: HDC, h: HWND) {
+        paint_wallpaper(dc, h);
+        BACKDROP.with_borrow(|backdrop| {
+            if backdrop.cutouts.is_empty() { return; }
+            let b = CreateSolidBrush(KEY);
+            for &[left, top, right, bottom] in &backdrop.cutouts {
+                FillRect(dc, &RECT { left, top, right, bottom }, b);
+            }
+            DeleteObject(b);
+        });
+    }
+
+    /// WorkerW paints the normal wallpaper outside its children. A widget may let input through
+    /// some of its pixels; these go back to the desktop, while the widget keeps its own clicks.
     pub unsafe extern "system" fn workerw_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if m == WM_ERASEBKGND {
-            let (bmp, cw, ch) = WALL.get();
-            if bmp != 0 { wall::paint(wp as _, bmp, cw, ch); } else { let mut r: RECT = std::mem::zeroed(); GetClientRect(h, &mut r); FillRect(wp as _, &r, windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _); }
-            return 1;
+        match m {
+            WM_ERASEBKGND => { paint_wallpaper(wp as _, h); 1 }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP =>
+                SendMessageW(GetParent(h), m, wp, lp),
+            _ => DefWindowProcW(h, m, wp, lp),
         }
-        DefWindowProcW(h, m, wp, lp)
     }
 
     #[cfg(test)]
     mod tests {
-        use super::Grid;
+        use super::{Grid, covers_monitor};
         use std::collections::HashSet;
+        use windows_sys::Win32::Foundation::RECT;
+
+        #[test]
+        fn wallpaper_covers_one_monitor_not_just_a_widget() {
+            let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            let portrait = RECT { left: 1920, top: 0, right: 3000, bottom: 1920 };
+            for monitor in [&primary, &portrait] {
+                assert!(!covers_monitor([400, 0, 900, 46], monitor));
+            }
+            assert!(covers_monitor([0, 0, 1920, 1080], &primary));
+            assert!(!covers_monitor([0, 0, 1920, 1080], &portrait));
+            assert!(covers_monitor([1920, 0, 3000, 1920], &portrait));
+        }
 
         #[test]
         fn grid_cells() {
@@ -2225,8 +2281,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let _ = sh::register_drop(list as _, h as isize);
                 if !desk() { let _ = sh::register_drop(ui::nav_window() as _, h as isize); } // drops onto the left pane's folders
                 if desk() && icons_hidden() { ShowWindow(list, SW_HIDE); }
-                // live wallpaper: the list is see-through (colour key), so over empty desktop OLE finds the wallpaper window under it,
-                // and walks up from there to the desktop window: it must accept the drop too
+                // A wallpaper cutout can hit the desktop window instead of the list, so both accept drops.
                 if desk() { let _ = sh::register_drop(h as _, h as isize); }
                 let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { start_target() };
                 load(h, start);
@@ -2340,7 +2395,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): the pane lists them (#186)
             0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { ui::nav_refresh(); 1 }
-            WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
+            WM_ERASEBKGND if desk() => { desk::erase(wp as _, h); 1 }
             WM_WINDOWPOSCHANGING if desk() => { // the desktop never rises above other windows
                 let wp = &mut *(lp as *mut WINDOWPOS);
                 wp.hwndInsertAfter = HWND_BOTTOM;
@@ -2592,6 +2647,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 SetFocus(list);
                 0
             }
+            // Gaps in the layered list can receive clicks here. Hand a blank-space gesture to the native list,
+            // which captures the mouse and updates its actual selection.
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP if desk() => {
+                let list = ST.with_borrow(|st| st.list);
+                if IsWindowVisible(list) != 0 {
+                    return SendMessageW(list, m, wp, lp); // the list fills the desktop at client (0, 0)
+                }
+                DefWindowProcW(h, m, wp, lp)
+            }
             // a click on the desktop itself, not on the icon list (which has its own NM_RCLICK menu): icons hidden, or
             // a secondary monitor, where the list does not reach (#125)
             WM_CONTEXTMENU if desk() && (icons_hidden() || wp as HWND == h) => { bg_menu(h); 0 }
@@ -2609,7 +2673,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 follow_wallpaper(h);
                 let list = ST.with_borrow(|st| st.list);
                 if set_desktop_spacing(list) { reload(h); }
-                desk::check_live(list);
+                desk::check_live(h, list);
                 follow_bin(list);
                 0
             }
