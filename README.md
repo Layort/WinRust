@@ -120,6 +120,8 @@ The gear menu also sets the bar position (bottom, top, left or right: a side bar
 
 The choice is stored in `%ProgramData%\WinRust\style.txt`.
 
+Turn on **Transparent preview background** under the taskbar gear → **Colors and transparency** to make the edges of Alt+Tab and taskbar window previews translucent. Window cards, titles and live thumbnails stay solid. This option is off by default and independent of **Bar opacity**.
+
 ## Benchmark
 
 One-off measurements on one machine (Windows 11 IoT Enterprise 10.0.26300, RTX 4060 Laptop, NTFS). Treat them as orders of magnitude, not lab numbers.

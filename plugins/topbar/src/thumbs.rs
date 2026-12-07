@@ -116,8 +116,11 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
     let dc = BeginPaint(host, &mut ps);
     let mut r: RECT = zeroed();
     GetClientRect(host, &mut r);
-    let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, r.right, r.bottom));
-    let ob = SelectObject(mem, bmp);
+    let Some(frame) = preview_material::Frame::new(host, dc, r, opt(Opt::PreviewGlass) != 0) else {
+        EndPaint(host, &ps);
+        return;
+    };
+    let mem = frame.dc();
     fill(mem, r, pal().line, sc(18));
     fill(mem, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(18));
     let f = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
@@ -125,10 +128,14 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
     SetBkMode(mem, TRANSPARENT as i32);
     for (k, (&w, c)) in wins.iter().zip(rects).enumerate() {
         let on = sel == Some(k);
+        let inner = RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) };
         if on {
             fill(mem, *c, pal().accent, sc(12));
+            frame.opaque(*c, sc(12));
+        } else {
+            frame.opaque(inner, sc(10));
         }
-        fill(mem, RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) }, if on { pal().active } else { pal().hover }, sc(10));
+        fill(mem, inner, if on { pal().active } else { pal().hover }, sc(10));
         let ic = CARD_ICONS.with_borrow(|all| all.get(&(host as usize)).and_then(|icons| icons.get(k)).copied().unwrap_or(null_mut()));
         let ic = if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic };
         let t = sc(TITLE);
@@ -148,10 +155,7 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
     }
     SelectObject(mem, of);
     DeleteObject(f);
-    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, ob);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    frame.present(dc);
     EndPaint(host, &ps);
 }
 

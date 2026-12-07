@@ -260,8 +260,7 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
 }
 
-/// The user's own look: every colour of the bar and the WinRust windows, and the bar's transparency. Each colour opens
-/// the Windows colour dialog; the last row goes back to the chosen theme's colours.
+/// The user's own colours, window preview background and bar opacity.
 pub(crate) unsafe fn colors_page() {
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     const PCT: [u8; 5] = [100, 85, 70, 55, 40];
@@ -278,11 +277,14 @@ pub(crate) unsafe fn colors_page() {
     let p = i18n::style::pal();
     let now = [p.bg, p.line, p.hover, p.active, p.accent, p.text, p.dim]; // what is shown now: the dialog starts there
     let mut items = vec![back(), fly::MItem::head(t!("Цвета (точка справа: изменён вами)", "Colors (dot on the right: changed by you)", ja: "色 (右の点: 変更済み)", pt: "Cores (ponto à direita: alterada por você)", zh: "颜色（右侧圆点：已由你更改）")).sep()];
+    let c0 = items.len();
     items.extend(colors.iter().enumerate().map(|(i, n)| fly::MItem::new(*n).swatch(now[i]).on(cur[i] != u32::MAX)));
+    let preview_glass = items.len();
+    items.push(fly::MItem::new(t!("Прозрачный фон превью окон", "Transparent preview background", ja: "プレビューの背景を透過", pt: "Fundo transparente nas prévias", zh: "窗口预览使用透明背景")).on(crate::opt(Opt::PreviewGlass) != 0).sep());
     items.push(fly::MItem::head(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度")));
+    let o0 = items.len();
     items.extend(PCT.iter().map(|&v| fly::MItem::new(if v == 100 { t!("100 %, без прозрачности", "100 %, solid", ja: "100 %、不透明", pt: "100 %, sólida", zh: "100 %，不透明").to_string() } else { format!("{v} %") }).on(i18n::style::bar_opacity() == v)));
     items.push(fly::MItem::new(t!("Вернуть цвета темы", "Back to the theme's colors", ja: "テーマの色に戻す", pt: "Voltar às cores do tema", zh: "恢复主题颜色")).danger().sep());
-    let (c0, o0) = (2, 3 + colors.len()); // first colour row, first opacity row
     gear_page("\u{E790}", t!("Цвета и прозрачность", "Colors and transparency", ja: "色と透明度", pt: "Cores e transparência", zh: "颜色与透明度"), t!("Поверх выбранной темы", "On top of the chosen theme", ja: "選択したテーマの上に適用", pt: "Sobre o tema escolhido", zh: "在所选主题之上"), items, move |i| {
         let bar = BAR.load(Relaxed) as HWND;
         if i == 0 {
@@ -299,6 +301,9 @@ pub(crate) unsafe fn colors_page() {
             if ChooseColorW(&mut cc) != 0 {
                 i18n::style::set_custom_color(i - c0, Some(cc.rgbResult));
             }
+        } else if i == preview_glass {
+            toggle(Opt::PreviewGlass);
+            return colors_page();
         } else if let Some(&v) = i.checked_sub(o0).and_then(|k| PCT.get(k)) {
             i18n::style::set_bar_opacity(v);
         } else {
