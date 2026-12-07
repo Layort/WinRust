@@ -1,6 +1,6 @@
 ﻿//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
 //! address pill) and the status line are painted by hand (double buffered, eased hover, click flash); the file list is the
-//! native list themed dark with taller rows. Everything is scaled by the system DPI.
+//! native list themed dark with taller rows. Its metrics follow the window DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
@@ -73,9 +73,13 @@ thread_local! {
 pub fn init_scale() {
     unsafe {
         let dc = GetDC(ptr::null_mut());
-        SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
+        set_dpi(GetDeviceCaps(dc, LOGPIXELSX as i32) as u32);
         ReleaseDC(ptr::null_mut(), dc);
     }
+}
+
+pub fn set_dpi(dpi: u32) {
+    if dpi != 0 { SCALE.set(dpi as f32 / 96.0); }
 }
 
 pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
@@ -154,9 +158,10 @@ pub unsafe fn restyle(h: HWND) {
         }
         1
     }
-    EnumChildWindows(h, Some(each), 0);
-    // the list rows' cached fonts and the title bar follow too
-    let (a, b) = FONTS.replace((0, 0));
+    let (a, b) = FONTS.replace((0, 0)); // keep old fonts alive until the controls switch to their replacements
+    let (list, edit) = ST.with_borrow(|s| (s.list, s.edit));
+    if list.is_null() { EnumChildWindows(h, Some(each), 0); } // Recycle Bin owns its controls
+    else { style_browser_list(list, edit); }
     for f in [a, b].into_iter().filter(|&f| f != 0) {
         DeleteObject(f as HGDIOBJ);
     }
@@ -169,13 +174,23 @@ pub unsafe fn restyle(h: HWND) {
 
 /// Dark list: themed scrollbars and header, own colours and font, taller rows.
 pub fn style_list(list: HWND) {
+    style_list_with_font(list, font(14, 400, ui_face()));
+}
+
+pub fn style_browser_list(list: HWND, edit: HWND) {
+    let (body, _) = list_fonts();
+    style_list_with_font(list, body);
+    unsafe { SendMessageW(edit, WM_SETFONT, body as usize, 1); }
+}
+
+fn style_list_with_font(list: HWND, body: isize) {
     unsafe {
         SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
         SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
-        SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
-        row_height(list, true);
+        SendMessageW(list, WM_SETFONT, body as usize, 1);
+        row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
     }
 }
@@ -195,6 +210,11 @@ pub fn row_height(list: HWND, on: bool) {
 thread_local! {
     static ROWHOT: Cell<isize> = const { Cell::new(-1) }; // list row under the pointer
     static FONTS: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // (name, details) fonts of the list rows
+}
+
+fn list_fonts() -> (isize, isize) {
+    if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+    FONTS.get()
 }
 
 /// "Today, 09:48" / "Yesterday, 21:50" for recent files, the plain date otherwise.
@@ -273,9 +293,8 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             if hdr {
                 // a date heading: only its name, in the accent colour, never highlighted
                 let x0 = r.left;
-                if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
                 SetBkMode(dc, TRANSPARENT as i32);
-                let of = SelectObject(dc, FONTS.get().0 as HFONT);
+                let of = SelectObject(dc, list_fonts().0 as HFONT);
                 text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
                 fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
                 SelectObject(dc, of);
@@ -300,8 +319,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
             if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
-            if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
-            let (f_name, f_det) = FONTS.get();
+            let (f_name, f_det) = list_fonts();
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
