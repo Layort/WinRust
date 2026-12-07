@@ -12,8 +12,8 @@
 // Run/Startup entries are started through `cmd /c start` (no RunOnce, no startup-delay rules, no disabled-list in
 // StartupApproved), topbar's "open" still shells out to explorer.exe for /select; upgrade when those matter.
 use std::{os::windows::process::CommandExt, path::PathBuf, process::Command, ptr, thread, time::{Duration, Instant}};
-use windows_sys::{core::BOOL, Win32::{Foundation::{HWND, LPARAM, RECT}, UI::{Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_WIN, RegisterHotKey}, WindowsAndMessaging::*}}};
-use winrust_common::reg;
+use windows_sys::{core::BOOL, Win32::{Foundation::{HWND, LPARAM, RECT}, UI::{Input::KeyboardAndMouse::{MOD_NOREPEAT, MOD_WIN}, WindowsAndMessaging::*}}};
+use winrust_common::{rdp_input::{self, LocalHotkeys}, reg};
 
 const WINLOGON: &str = r"HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -220,13 +220,15 @@ fn run_shell() {
 /// Win+D (show desktop) and Win+E (file manager) for sessions where Explorer is not the shell. Never returns.
 fn hotkey_loop() {
     unsafe {
-        RegisterHotKey(ptr::null_mut(), 1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
-        RegisterHotKey(ptr::null_mut(), 2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
+        let _hotkeys = LocalHotkeys::watch(ptr::null_mut());
+        LocalHotkeys::register(1, MOD_WIN | MOD_NOREPEAT, 'D' as u32);
+        LocalHotkeys::register(2, MOD_WIN | MOD_NOREPEAT, 'E' as u32);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, ptr::null_mut(), 0, 0) > 0 {
-            match (m.message == WM_HOTKEY).then_some(m.wParam) {
-                Some(1) => winrust_common::desktop::toggle(),
-                Some(2) => { let fm = dir().join("rust-explorer.exe"); let _ = quiet(if fm.exists() { fm } else { "explorer.exe".into() }).spawn(); }
+            if m.message != WM_HOTKEY || rdp_input::owns_foreground() { continue; }
+            match m.wParam {
+                1 => winrust_common::desktop::toggle(),
+                2 => { let fm = dir().join("rust-explorer.exe"); let _ = quiet(if fm.exists() { fm } else { "explorer.exe".into() }).spawn(); }
                 _ => {}
             }
         }

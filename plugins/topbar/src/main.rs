@@ -3263,7 +3263,7 @@ unsafe fn open_launcher() -> bool {
         return false;
     }
     AllowSetForegroundWindow(u32::MAX); // else no focus, so no click-outside close (#292)
-    PostMessageW(h, WM_HOTKEY, 1, (MOD_ALT | MOD_NOREPEAT) as isize | ((VK_SPACE as isize) << 16));
+    PostMessageW(h, WM_HOTKEY, 1, 0); // explicit request, not the keyboard's WM_HOTKEY
     true
 }
 

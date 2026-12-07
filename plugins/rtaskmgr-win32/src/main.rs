@@ -234,7 +234,8 @@ fn main() {
 
     // горячая клавиша Ctrl+Alt+T
     let hwnd = app.win.handle.hwnd().unwrap();
-    unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
+    let _hotkeys = winrust_common::rdp_input::LocalHotkeys::watch(hwnd.cast());
+    winrust_common::rdp_input::LocalHotkeys::register(1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32);
 
     let a = app.clone();
     let _raw = nwg::bind_raw_event_handler(&app.win.handle, 0x10000, move |hwnd, msg, w, l| -> Option<isize> {
@@ -296,7 +297,9 @@ fn main() {
                 Some(a.edit_brush.get())
             },
             WM_HOTKEY if w == 1 => {
-                a.show_window();
+                if !winrust_common::rdp_input::owns_foreground() {
+                    a.show_window();
+                }
                 Some(0)
             }
             _ => None,

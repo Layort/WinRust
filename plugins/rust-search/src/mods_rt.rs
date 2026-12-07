@@ -10,7 +10,7 @@ use std::{
 };
 
 pub const T_MODS: usize = 4;
-pub const WM_EXPAND: u32 = WM_APP + 30; // wParam = index into EXPAND, from the keyboard hook
+pub const WM_EXPAND: u32 = WM_APP + 30; // wParam = index into EXPAND; lParam = original foreground HWND
 
 type Scripts = Vec<Option<Arc<Script>>>;
 
@@ -33,7 +33,7 @@ fn rt<R>(f: impl FnOnce(&mut Rt) -> R) -> R {
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static WIDGETS: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
 static EXPAND: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new()); // (trigger, script, block)
-static TYPED: Mutex<String> = Mutex::new(String::new());
+static TYPED: Mutex<(isize, String)> = Mutex::new((0, String::new()));
 
 fn scripts() -> Scripts {
     st(|s| s.scripts.iter().map(|x| x.2.clone()).collect())
@@ -239,12 +239,26 @@ pub fn search_rows(q: &str, all: &Scripts) -> Vec<String> {
 }
 
 /// Text expansions: the last typed characters, matched against the mods' triggers. Only the user's own keystrokes count
-/// (injected ones, ours included, are skipped); Ctrl / Alt shortcuts, Enter, Tab, arrows and clicks start over.
+/// (injected ones, ours included, are skipped); navigation, shortcuts and foreground changes start over.
 unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if n < 0 || (w != WM_KEYDOWN as usize && w != WM_SYSKEYDOWN as usize) {
+        return CallNextHookEx(null_mut(), n, w, l);
+    }
     let k = &*(l as *const KBDLLHOOKSTRUCT);
-    if n >= 0 && (w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize) && k.flags & LLKHF_INJECTED == 0 {
+    if k.flags & LLKHF_INJECTED == 0 {
+        let foreground = GetForegroundWindow();
+        let suspended = LocalHotkeys::suspended();
+        let mut buffer = TYPED.lock().unwrap();
+        let (window, typed) = &mut *buffer;
+        if *window != foreground as isize || suspended {
+            *window = foreground as isize;
+            typed.clear();
+        }
+        if suspended {
+            drop(buffer);
+            return CallNextHookEx(null_mut(), n, w, l);
+        }
         let down = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-        let mut typed = TYPED.lock().unwrap();
         match k.vkCode as u16 {
             VK_BACK => _ = typed.pop(),
             VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CAPITAL => {}
@@ -257,7 +271,7 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if GetKeyState(VK_CAPITAL as i32) & 1 != 0 {
                     state[VK_CAPITAL as usize] = 1;
                 }
-                let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut()));
+                let layout = GetKeyboardLayout(GetWindowThreadProcessId(foreground, null_mut()));
                 let mut buf = [0u16; 8];
                 // flag 4: do not change the keyboard state (dead keys keep working in the app)
                 let r = ToUnicodeEx(vk as u32, k.scanCode, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 4, layout);
@@ -269,7 +283,10 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         let hit = EXPAND.lock().unwrap().iter().position(|(t, _, _)| typed.ends_with(t.as_str()));
                         if let Some(i) = hit {
                             typed.clear();
-                            PostMessageW(MAIN.load(Relaxed) as HWND, WM_EXPAND, i, 0);
+                            // The WinEvent can still be queued when the trigger arrives.
+                            if expansion_target(foreground as isize) {
+                                PostMessageW(MAIN.load(Relaxed) as HWND, WM_EXPAND, i, foreground as LPARAM);
+                            }
                         }
                     }
                     _ => typed.clear(),
@@ -280,15 +297,22 @@ unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     CallNextHookEx(null_mut(), n, w, l)
 }
 
+fn expansion_target(window: isize) -> bool {
+    window != 0 && unsafe { GetForegroundWindow() } as isize == window && !rdp_input::owns_foreground()
+}
+
 /// WM_EXPAND: the trigger was just typed; erase it and type the block's text.
-pub fn expand(i: usize) {
+pub fn expand(i: usize, window: isize) {
+    if !expansion_target(window) { return; }
     let Some((trigger, si, bi)) = EXPAND.lock().unwrap().get(i).cloned() else { return };
     let Some(sc) = scripts().get(si).cloned().flatten() else { return };
     std::thread::spawn(move || {
+        if !expansion_target(window) { return; }
         let Some(f) = sc.expand.get(bi).map(|x| x.1.clone()) else { return };
         if let Ok(v) = sc.call(&f, ()) {
             let text = if v.is_unit() { String::new() } else { v.to_string() };
             std::thread::sleep(Duration::from_millis(30)); // let the trigger's last key reach the app first
+            if !expansion_target(window) { return; }
             script_host::backspaces(trigger.chars().count());
             script_host::type_unicode(&text);
         }

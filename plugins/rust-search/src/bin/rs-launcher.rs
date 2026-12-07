@@ -57,7 +57,7 @@ use windows_sys::Win32::{
 
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
-use winrust_common::style::{pal, style, ui_face};
+use winrust_common::{rdp_input::{self, LocalHotkeys}, style::{pal, style, ui_face}};
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
@@ -628,12 +628,12 @@ unsafe fn load_mods(h: HWND) {
     }
     let old = st(|s| s.mod_keys.len());
     for i in 0..old {
-        UnregisterHotKey(h, MOD_KEY0 + i as i32);
+        LocalHotkeys::unregister(MOD_KEY0 + i as i32);
     }
     let mut keys = vec![];
     for m in &mods {
         if let Mod::Hotkey { mods, vk, cmd } = m {
-            if RegisterHotKey(h, MOD_KEY0 + keys.len() as i32, mods | MOD_NOREPEAT, *vk) != 0 {
+            if LocalHotkeys::register(MOD_KEY0 + keys.len() as i32, mods | MOD_NOREPEAT, *vk) {
                 keys.push(cmd.clone());
             } // taken by another program: skipped
         }
@@ -789,6 +789,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         return 0;
     }
     match m {
+        // Focus can change before the WinEvent callback unregisters the chord (or before this
+        // queued message is dispatched). The topbar's explicit launcher requests have lp == 0.
+        WM_HOTKEY if (wp >= MOD_KEY0 as usize || (wp == 1 && lp != 0)) && rdp_input::owns_foreground() => 0,
         WM_HOTKEY if wp >= MOD_KEY0 as usize => {
             if let Some(cmd) = st(|s| s.mod_keys.get(wp - MOD_KEY0 as usize).cloned()) {
                 run_mod_cmd(&cmd);
@@ -832,7 +835,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         mods_rt::WM_EXPAND => {
-            mods_rt::expand(wp);
+            mods_rt::expand(wp, lp);
             0
         }
         0x031D => {
@@ -1988,7 +1991,8 @@ fn main() {
         st(|s| s.scale = scale);
         apply_style(main);
 
-        if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
+        let _hotkeys = LocalHotkeys::watch(main);
+        if !LocalHotkeys::register(1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }

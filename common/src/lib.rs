@@ -20,6 +20,7 @@ pub mod mft;
 pub mod mods;
 pub mod power;
 pub mod proc;
+pub mod rdp_input;
 pub mod reg;
 pub mod search;
 pub mod settings;

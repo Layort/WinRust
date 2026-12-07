@@ -40,9 +40,32 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
     if n >= 0 {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+        let physical = k.flags & LLKHF_INJECTED == 0;
+        let vk = k.vkCode as u16;
+        let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+        let no_explorer = !EXPLORER_UP.load(Relaxed);
+        let bar = BAR.load(Relaxed) as HWND;
+        let win_bit = match vk { VK_LWIN => 1, VK_RWIN => 2, _ => 0 };
+        let alt = k.flags & LLKHF_ALTDOWN != 0;
+        let alt_tab = vk == VK_TAB && alt && !held(VK_CONTROL);
+        let media = no_explorer && matches!(vk, VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE | VK_SNAPSHOT);
+        let win = held(VK_LWIN) as u8 | (held(VK_RWIN) as u8) << 1;
+        // The periodically reinstalled hook can run before mstsc's. Pass both transitions through,
+        // before our media keys, shortcut actions, or synthetic Win release. No window lookup for ordinary typing.
+        if (win_bit != 0 || win != 0 || alt || media || TILE_KEY_DOWN.load(Relaxed) || SWITCHING.load(Relaxed))
+            && winrust_common::rdp_input::owns_foreground()
+        {
+            WIN_ALONE.store(false, Relaxed);
+            WIN_DOWN.store(0, Relaxed);
+            TILE_KEY_DOWN.store(false, Relaxed);
+            if SWITCHING.swap(false, Relaxed) {
+                PostMessageW(bar, ALT_UP, 1, 0); // close a local switcher without changing focus
+            }
+            return CallNextHookEx(null_mut(), n, w, l);
+        }
         // without explorer nobody handles the volume keys, and Surface's power + volume-up arrives as an injected Win+PrtSc
         // (the injected events are skipped below, so these two are taken before that check)
-        if !EXPLORER_UP.load(Relaxed) {
+        if no_explorer {
             let vol = [(VK_VOLUME_UP, 0), (VK_VOLUME_DOWN, 1), (VK_VOLUME_MUTE, 2)].into_iter().find(|&(vk, _)| k.vkCode == vk as u32);
             if let Some((_, v)) = vol {
                 if down0 {
@@ -57,23 +80,20 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 return 1;
             }
         }
-        let win_bit = match k.vkCode as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => 0 };
         if win_bit != 0 {
             if down0 { WIN_DOWN.fetch_or(win_bit, Relaxed) } else { WIN_DOWN.fetch_and(!win_bit, Relaxed) };
-        } else if down0 && k.flags & LLKHF_INJECTED == 0 {
+        } else if down0 && physical {
             // a lost release leaves Win held: typing G then opened the Game Bar (#308)
-            let sys = (GetAsyncKeyState(VK_LWIN as i32) < 0) as u8 | ((GetAsyncKeyState(VK_RWIN as i32) < 0) as u8) << 1;
-            let stuck = stuck_win(WIN_DOWN.load(Relaxed), sys);
+            let stuck = stuck_win(WIN_DOWN.load(Relaxed), win);
             for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
                 if stuck & bit != 0 {
                     win_release(vk);
                 }
             }
         }
-        if k.flags & LLKHF_INJECTED == 0 {
+        if physical {
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
-            let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
             // Ctrl+Alt+T runs the same tiling action as the gear menu, once per key press.
             if k.vkCode == b'T' as u32 {
                 if !down0 {
@@ -167,14 +187,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
-            let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
-            let bar = BAR.load(Relaxed) as HWND;
+            let down = down0;
             // Alt+Tab: our own switcher. Without explorer Windows only flips to the next window blindly, and a fullscreen
             // game often takes the focus straight back.
-            if k.vkCode == VK_TAB as u32 && k.flags & LLKHF_ALTDOWN != 0 && GetAsyncKeyState(VK_CONTROL as i32) >= 0 {
+            if alt_tab {
                 if down {
                     SWITCHING.store(true, Relaxed);
-                    PostMessageW(bar, ALT_TAB, (GetAsyncKeyState(VK_SHIFT as i32) < 0) as usize, 0);
+                    PostMessageW(bar, ALT_TAB, held(VK_SHIFT) as usize, 0);
                 }
                 return 1;
             }
