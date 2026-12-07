@@ -8,7 +8,7 @@ pub(crate) unsafe fn style_menu() {
     let items = vec![
         fly::MItem::head(t!("Внешний вид", "Look", ja: "外観", pt: "Aparência", zh: "外观")),
         fly::MItem::new(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题")).hint(style_name(style())).swatch(i18n::style::pal().accent),
-        fly::MItem::new(t!("Цвета и прозрачность", "Colors and transparency", ja: "色と透明度", pt: "Cores e transparência", zh: "颜色与透明度")).hint("›"),
+        fly::MItem::new(t!("Цвета и прозрачность", "Colors and transparency", ja: "色と透明度", pt: "Cores e transparência", zh: "颜色与透明度")).hint(if st::following_windows() { follow_windows_name() } else { "›" }),
         fly::MItem::new(t!("Сохранённые виды", "Saved looks", ja: "保存した外観", pt: "Aparências salvas", zh: "已保存的外观")).hint("›"),
         fly::MItem::new(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言")).hint(i18n::lang().name()),
         fly::MItem::head(t!("Панель", "Bar", ja: "バー", pt: "Barra", zh: "任务栏")).sep(),
@@ -263,6 +263,7 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
 /// The user's own look: every colour of the bar and the WinRust windows, and the bar's transparency. Each colour opens
 /// the Windows colour dialog; the last row goes back to the chosen theme's colours.
 pub(crate) unsafe fn colors_page() {
+    if i18n::style::following_windows() { return windows_looks_page(); }
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     const PCT: [u8; 5] = [100, 85, 70, 55, 40];
     let colors = [
@@ -319,6 +320,8 @@ pub(crate) unsafe fn templates_page() {
     if list.is_empty() {
         items.push(fly::MItem::head(t!("Пока пусто: настройте вид и сохраните", "None yet: set up a look and save it", ja: "まだありません: 外観を設定して保存してください", pt: "Nenhum ainda: monte uma aparência e salve", zh: "暂无：设置好外观后保存")));
     }
+    let follow = items.len();
+    items.push(fly::MItem::new(follow_windows_name()).hint("›").on(i18n::style::following_windows()));
     let first = items.len(); // index of the first template row
     for th in &list {
         let accent = if th.colors[4] != u32::MAX { th.colors[4] } else { PALS[ALL.iter().position(|&s| s == th.style).unwrap_or(0)].accent };
@@ -334,6 +337,8 @@ pub(crate) unsafe fn templates_page() {
         let mut list = list;
         if i == 0 {
             return style_menu();
+        } else if i == follow {
+            return windows_looks_page();
         } else if (first..save).contains(&i) {
             list[i - first].apply();
             relook(false);
@@ -346,6 +351,65 @@ pub(crate) unsafe fn templates_page() {
             return delete_page();
         }
         templates_page();
+    });
+}
+
+fn follow_windows_name() -> &'static str {
+    t!("Как в Windows", "Follow Windows", ja: "Windows に合わせる", pt: "Seguir o Windows", zh: "跟随 Windows")
+}
+
+fn mode_name(light: bool) -> &'static str {
+    if light { t!("Светлый", "Light", ja: "ライト", pt: "Claro", zh: "浅色") }
+    else { t!("Тёмный", "Dark", ja: "ダーク", pt: "Escuro", zh: "深色") }
+}
+
+unsafe fn save_windows_looks(names: &i18n::style::WindowsLooks) {
+    if i18n::style::set_windows_looks(names).is_err() {
+        let text = t!("Не удалось сохранить выбор внешнего вида.", "Could not save the appearance choices.", ja: "外観の設定を保存できませんでした。", pt: "Não foi possível salvar as opções de aparência.", zh: "无法保存外观设置。");
+        MessageBoxW(BAR.load(Relaxed) as HWND, wide(text).as_ptr(), wide(follow_windows_name()).as_ptr(), MB_OK | MB_ICONWARNING);
+    } else {
+        relook(true);
+    }
+}
+
+unsafe fn windows_looks_page() {
+    use i18n::style::{self as st, WindowsLooks};
+    let names = st::windows_looks();
+    let themes = st::themes();
+    let hint = |name: &str| {
+        if themes.iter().any(|t| t.name == name) { name.to_string() }
+        else { t!("Выбрать…", "Choose…", ja: "選択…", pt: "Escolher…", zh: "选择…").into() }
+    };
+    let mut items = vec![back(),
+        fly::MItem::new(mode_name(true)).hint(hint(&names.light)),
+        fly::MItem::new(mode_name(false)).hint(hint(&names.dark)),
+    ];
+    if names != WindowsLooks::default() {
+        items.push(fly::MItem::new(t!("Использовать постоянный вид", "Use the fixed look", ja: "固定の外観を使う", pt: "Usar aparência fixa", zh: "恢复固定外观")).sep());
+    }
+    gear_page("\u{E790}", follow_windows_name(), t!("Назначьте вид для обоих режимов приложений", "Choose a look for each Windows app mode", ja: "各アプリ モードの外観を選ぶ", pt: "Escolha uma aparência para cada modo do Windows", zh: "为 Windows 应用浅色和深色各选一套"), items, |i| match i {
+        1 | 2 => pick_windows_look(i == 1),
+        3 => { save_windows_looks(&WindowsLooks::default()); windows_looks_page(); }
+        _ => templates_page(),
+    });
+}
+
+unsafe fn pick_windows_look(light: bool) {
+    use i18n::style as st;
+    let list = st::themes();
+    let mut names = st::windows_looks();
+    let selected = if light { &names.light } else { &names.dark };
+    let mut items = vec![back()];
+    if list.is_empty() {
+        items.push(fly::MItem::head(t!("Сначала сохраните свой вид", "Save a look first", ja: "先に外観を保存してください", pt: "Salve uma aparência primeiro", zh: "请先保存一套外观")));
+    }
+    items.extend(list.iter().map(|theme| fly::MItem::new(theme.name.clone()).on(&theme.name == selected)));
+    gear_page("\u{E8F1}", mode_name(light), follow_windows_name(), items, move |i| {
+        if let Some(look) = i.checked_sub(1).and_then(|k| list.get(k)) {
+            if light { names.light = look.name.clone(); } else { names.dark = look.name.clone(); }
+            save_windows_looks(&names);
+        }
+        windows_looks_page();
     });
 }
 
@@ -363,6 +427,7 @@ pub(crate) unsafe fn delete_page() {
         }
         list.remove(i - 1);
         i18n::style::save_themes(&list);
+        relook(false);
         if list.is_empty() { templates_page() } else { delete_page() }
     });
 }

@@ -6,6 +6,9 @@ use std::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW};
 
+mod windows_looks;
+pub use windows_looks::{WindowsLooks, following_windows, refresh_windows_look, set_windows_looks, windows_looks};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Style {
     Normal,
@@ -73,6 +76,14 @@ fn store(s: Style) {
 
 /// Reads the file again now (on the "style changed" broadcast).
 pub fn reload() {
+    reload_manual_style();
+    if windows_looks::reload() {
+        COLORS_AT.store(0, Relaxed);
+        OPACITY_AT.store(0, Relaxed);
+    }
+}
+
+fn reload_manual_style() {
     crate::reload_lang(); // the same broadcast also announces a language switch
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
     let name = std::env::var("WINRUST_STYLE").ok().or_else(|| file().and_then(|f| std::fs::read_to_string(f).ok()));
@@ -81,22 +92,28 @@ pub fn reload() {
 
 /// The current style. The file is read again at most once a second, so a program that missed the broadcast still follows.
 pub fn style() -> Style {
+    if let Some(look) = windows_looks::active() { return look.style; }
     if CUR.load(Relaxed) == u8::MAX || now_ms().saturating_sub(READ_AT.load(Relaxed)) > 1000 {
-        reload();
+        reload_manual_style();
     }
     ALL[CUR.load(Relaxed) as usize % ALL.len()]
 }
 
 /// Switches this process, writes the choice and tells the other WinRust windows to repaint in it.
 pub fn set_style(s: Style) {
+    windows_looks::clear();
     store(s);
     if let Some(f) = file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, s.name());
     }
-    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+    broadcast();
 }
 
+/// Notify windows after the effective look changes.
+pub fn broadcast() {
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
 fn autohide_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("autohide.txt"))
 }
@@ -361,6 +378,9 @@ fn colors_text(c: &[u32; 7], sep: &str) -> String {
 
 /// The user's colours (one per `COLOR_NAMES`, u32::MAX = not set), None when none is set. Re-read once a second.
 pub fn custom_colors() -> Option<[u32; 7]> {
+    if let Some(look) = windows_looks::active() {
+        return look.colors.iter().any(|&v| v != u32::MAX).then_some(look.colors);
+    }
     let mut c = COLORS.lock().unwrap();
     if now_ms().saturating_sub(COLORS_AT.load(Relaxed)) > 1000 {
         *c = read_colors();
@@ -402,6 +422,7 @@ static OPACITY_AT: AtomicU64 = AtomicU64::new(0);
 
 /// How opaque the topbar is, percent (30..=100). Re-read once a second.
 pub fn bar_opacity() -> u8 {
+    if let Some(look) = windows_looks::active() { return look.opacity; }
     if now_ms().saturating_sub(OPACITY_AT.load(Relaxed)) > 1000 {
         let v = opacity_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).map_or(100, |v| v.clamp(30, 100));
         OPACITY.store(v, Relaxed);
@@ -443,7 +464,8 @@ impl Theme {
     }
     /// What is on screen now.
     pub fn current(name: &str) -> Theme {
-        Theme { name: name.into(), style: style(), colors: read_colors(), opacity: bar_opacity() }
+        let colors = windows_looks::active().map_or_else(read_colors, |look| look.colors);
+        Theme { name: name.into(), style: style(), colors, opacity: bar_opacity() }
     }
     /// Switches every WinRust window to this look.
     pub fn apply(&self) {
@@ -465,7 +487,9 @@ pub fn themes() -> Vec<Theme> {
 pub fn save_themes(t: &[Theme]) {
     if let Some(f) = themes_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, t.iter().map(|t| t.line() + "\n").collect::<String>());
+        if std::fs::write(f, t.iter().map(|t| t.line() + "\n").collect::<String>()).is_ok() && windows_looks::reload() {
+            broadcast();
+        }
     }
 }
 

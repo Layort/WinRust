@@ -348,6 +348,11 @@ pub fn any_open() -> bool {
     FLY.get().is_some()
 }
 
+pub(super) unsafe fn invalidate() {
+    let h = FH.get();
+    if !h.is_null() { InvalidateRect(h, null(), 0); }
+}
+
 /// Short status line shown at the bottom of the open panel (Start: "Added to Start: ...").
 pub fn note(s: &str) {
     NOTE.set(s.to_string());

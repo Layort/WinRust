@@ -535,9 +535,12 @@ unsafe fn hit(h: HWND, lp: LPARAM) -> usize {
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if m == winrust_common::style::msg() {
+    let style_changed = m == winrust_common::style::msg();
+    let windows_changed = (m == WM_THEMECHANGED || (m == WM_SETTINGCHANGE && wp == 0))
+        && winrust_common::style::refresh_windows_look();
+    if style_changed || windows_changed {
         // the topbar switched the WinRust style: new colours and fonts now, like the file manager
-        winrust_common::style::reload();
+        if style_changed { winrust_common::style::reload(); }
         let old = FONTS.replace([0; 4]);
         for f in old.into_iter().filter(|&f| f != 0) { DeleteObject(f as _); }
         style_edit(EDIT.get());
