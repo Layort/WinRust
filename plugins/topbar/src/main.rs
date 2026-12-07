@@ -625,7 +625,7 @@ const SW_CLIP_TIMER: usize = 9;
 
 thread_local! {
     static SW_MON: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // the monitor it is shown on
-    static SW_CARDS: RefCell<(Vec<RECT>, Vec<isize>)> = const { RefCell::new((Vec::new(), Vec::new())) }; // card rects, DWM previews
+    static SW_CARDS: RefCell<(Vec<RECT>, Vec<Option<thumbs::Thumbnail>>)> = const { RefCell::new((Vec::new(), Vec::new())) }; // card rects, DWM previews
     // where the pointer was when the switcher opened: a window appearing under a still pointer gets a WM_MOUSEMOVE,
     // which must not pick the card under it (#183, #116); None once the pointer really moved
     static SW_PT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };

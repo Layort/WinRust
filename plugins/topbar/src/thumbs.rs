@@ -70,48 +70,64 @@ unsafe fn load_card_icon(w: HWND) -> HICON {
     if window_icon.is_null() { null_mut() } else { CopyIcon(window_icon) }
 }
 
-/// Live previews of `wins` drawn by DWM into `host` over the cards. 0 where there is none (minimized windows show
-/// nothing in DWM: their card keeps the big icon painted underneath).
-pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<isize> {
+pub(crate) struct Thumbnail {
+    id: isize,
+    destination: RECT,
+}
+
+fn fit_thumbnail(area: RECT, src: SIZE) -> Option<RECT> {
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    if w <= 0 || h <= 0 || src.cx <= 0 || src.cy <= 0 { return None; }
+    let k = (w as f32 / src.cx as f32).min(h as f32 / src.cy as f32).min(1.0);
+    let (dw, dh) = (((src.cx as f32 * k) as i32).max(1), ((src.cy as f32 * k) as i32).max(1));
+    let (x, y) = (area.left + (w - dw) / 2, area.top + (h - dh) / 2);
+    Some(RECT { left: x, top: y, right: x + dw, bottom: y + dh })
+}
+
+/// DWM may draw a live or retained frame over a card. A successful registration alone does not mean a frame exists.
+pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<Option<Thumbnail>> {
     let icons = wins.iter().map(|&w| load_card_icon(w)).collect();
     CARD_ICONS.with_borrow_mut(|all| { all.insert(host as usize, icons); });
     wins.iter().zip(rects).map(|(&w, r)| {
+        let mut affinity = WDA_NONE;
+        if GetWindowDisplayAffinity(w, &mut affinity) != 0 && affinity != WDA_NONE { return None; }
         let mut id = 0isize;
-        if IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
-            return 0;
-        }
+        if DwmRegisterThumbnail(host, w, &mut id) != 0 { return None; }
         let mut src = SIZE { cx: 0, cy: 0 };
-        DwmQueryThumbnailSourceSize(id, &mut src);
-        let a = preview_area(r);
-        let (aw, ah) = ((a.right - a.left) as f32, (a.bottom - a.top) as f32);
-        let k = if src.cx > 0 && src.cy > 0 { (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0) } else { 1.0 };
-        let (dw, dh) = ((src.cx as f32 * k) as i32, (src.cy as f32 * k) as i32);
-        let (dx, dy) = (a.left + (aw as i32 - dw) / 2, a.top + (ah as i32 - dh) / 2);
+        let destination = (DwmQueryThumbnailSourceSize(id, &mut src) >= 0).then(|| fit_thumbnail(preview_area(r), src)).flatten();
+        let Some(destination) = destination else {
+            DwmUnregisterThumbnail(id);
+            return None;
+        };
         let p = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
-            rcDestination: RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh },
+            rcDestination: destination,
             rcSource: zeroed(),
             opacity: 255,
             fVisible: 1,
             fSourceClientAreaOnly: 0,
         };
-        DwmUpdateThumbnailProperties(id, &p);
-        id
+        if DwmUpdateThumbnailProperties(id, &p) < 0 {
+            DwmUnregisterThumbnail(id);
+            None
+        } else {
+            Some(Thumbnail { id, destination })
+        }
     }).collect()
 }
 
-pub(crate) unsafe fn unregister(host: HWND, ids: &mut Vec<isize>) {
+pub(crate) unsafe fn unregister(host: HWND, ids: &mut Vec<Option<Thumbnail>>) {
     if let Some(icons) = CARD_ICONS.with_borrow_mut(|all| all.remove(&(host as usize))) {
         for icon in icons { if !icon.is_null() { DestroyIcon(icon); } }
     }
-    ids.drain(..).filter(|&id| id != 0).for_each(|id| {
-        DwmUnregisterThumbnail(id);
+    ids.drain(..).flatten().for_each(|thumb| {
+        DwmUnregisterThumbnail(thumb.id);
     });
 }
 
 /// Paints the cards (background, title row with icon and close box, big icon where DWM shows no preview) of `host`.
 /// `sel` gets the accent ring.
-pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isize], sel: Option<usize>) {
+pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<Thumbnail>], sel: Option<usize>) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(host, &mut ps);
     let mut r: RECT = zeroed();
@@ -140,9 +156,11 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
         if on {
             text(mem, "\u{2715}", x, pal().text, DT_CENTER);
         }
-        if ids.get(k).is_none_or(|&id| id == 0) {
-            let a = preview_area(c);
-            let s = sc(48).min(a.right - a.left).min(a.bottom - a.top).max(sc(16));
+        // Some windows register a thumbnail without supplying pixels. Paint the large icon anyway,
+        // entirely under the destination so a frame, when available, covers it without a second icon showing.
+        let a = ids.get(k).and_then(Option::as_ref).map_or_else(|| preview_area(c), |thumb| thumb.destination);
+        let s = sc(48).min(a.right - a.left).min(a.bottom - a.top);
+        if s > 0 {
             DrawIconEx(mem, (a.left + a.right - s) / 2, (a.top + a.bottom - s) / 2, ic, s, s, 0, null_mut(), DI_NORMAL);
         }
     }
@@ -159,7 +177,7 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
 
 thread_local! {
     pub(crate) static PVWND: Cell<HWND> = const { Cell::new(null_mut()) };
-    static PV: RefCell<(Vec<HWND>, Vec<RECT>, Vec<isize>, Option<usize>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), None)) };
+    static PV: RefCell<(Vec<HWND>, Vec<RECT>, Vec<Option<Thumbnail>>, Option<usize>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), None)) };
     static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
     static PV_AWAY: Cell<u64> = const { Cell::new(0) };
 }
@@ -263,7 +281,17 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
 
 #[cfg(test)]
 mod tests {
-    use super::grid;
+    use super::{RECT, SIZE, fit_thumbnail, grid};
+
+    #[test]
+    fn native_frame_is_centered_and_can_hide_the_icon_underneath() {
+        let area = RECT { left: 10, top: 28, right: 210, bottom: 128 };
+        let skinny = fit_thumbnail(area, SIZE { cx: 30, cy: 300 }).unwrap();
+        assert_eq!((skinny.left, skinny.top, skinny.right, skinny.bottom), (105, 28, 115, 128));
+        assert!(fit_thumbnail(area, SIZE { cx: 0, cy: 0 }).is_none());
+        let small = fit_thumbnail(area, SIZE { cx: 20, cy: 20 }).unwrap();
+        assert_eq!((small.left, small.top, small.right, small.bottom), (100, 68, 120, 88));
+    }
 
     #[test]
     fn closing_a_popup_releases_its_icon_copies() {
