@@ -2294,8 +2294,8 @@ unsafe fn note_minimize(w: HWND) {
     });
 }
 
-/// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
-/// other minimized one goes through SwitchToThisWindow, the call Windows' own Alt+Tab makes: it activates and restores in one
+/// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step.
+/// Other minimized windows normally go through SwitchToThisWindow: it activates and restores in one
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
@@ -2307,7 +2307,16 @@ pub(crate) unsafe fn bring(w: HWND) {
     let was_iconic = IsIconic(w) != 0;
     let remembered = WAS_MAX.with_borrow_mut(|v| v.iter().position(|&x| x == w).map(|i| { v.swap_remove(i); }));
     let was_max = was_iconic && (remembered.is_some() || (placed && wp.flags & RESTORE_TO_MAX != 0));
-    if was_max && placed {
+    let mstsc = || {
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32) as usize;
+        class[..n].iter().copied().eq("TscShellContainerClass".encode_utf16())
+    };
+    if was_iconic && mstsc() {
+        // SwitchToThisWindow sends SC_RESTORE, which mstsc uses to leave fullscreen.
+        // Show the existing window without sending that command or changing its placement.
+        ShowWindow(w, SW_RESTORE);
+    } else if was_max && placed {
         // show it maximized straight away: SwitchToThisWindow first restores it, and maximizing after visibly flickers
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
