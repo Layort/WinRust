@@ -23,6 +23,7 @@ mod clip;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
+mod file_manager;
 mod quick;
 mod tray;
 mod status;
@@ -178,6 +179,7 @@ struct Pin {
     args: String,   // what the shortcut passes to it (browser profile), "" if none
     aumid: String,  // lower-case AppUserModelID the shortcut carries (a browser profile's own, #132), "" if none
     icon: HICON,
+    file_manager: bool,
 }
 struct Btn {
     pin: Option<usize>,
@@ -567,17 +569,20 @@ unsafe fn tip_text(h: i32) -> String {
         },
         t if t > TAPP && t < TAPP + 100 => bar_idx().get((t - TAPP - 1) as usize).and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|i| i.tip.clone()))).unwrap_or_default(),
         i if i >= 1 => {
-            let (wins, lnk) = BTNS.with_borrow(|b| b.get(i as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| wstr_of(&x.lnk))))))).unwrap_or_default();
+            let (wins, pin) = BTNS.with_borrow(|b| b.get(i as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
             let title = |w: HWND| {
                 let mut b = [0u16; 256];
                 let n = GetWindowTextW(w, b.as_mut_ptr(), 256).max(0) as usize;
                 String::from_utf16_lossy(&b[..n])
             };
-            match (wins.first(), lnk) {
-                (Some(&w), _) if wins.len() > 1 => format!("{}  (+{})", title(w), wins.len() - 1),
-                (Some(&w), _) => title(w),
-                (None, Some(l)) => std::path::Path::new(&l).file_stem().unwrap_or_default().to_string_lossy().into(),
-                _ => String::new(),
+            match wins.first() {
+                Some(&w) if wins.len() > 1 => format!("{}  (+{})", title(w), wins.len() - 1),
+                Some(&w) => title(w),
+                None => PINS.with_borrow(|pins| pin.and_then(|i| pins.get(i)).map(|p| {
+                    if p.file_manager { file_manager::NAME.into() } else {
+                        std::path::Path::new(&wstr_of(&p.lnk)).file_stem().unwrap_or_default().to_string_lossy().into()
+                    }
+                }).unwrap_or_default()),
             }
         }
         _ => String::new(),
@@ -1448,6 +1453,9 @@ unsafe fn taskband_links() -> Vec<((String, String), PathBuf)> {
 /// Pinned apps (the .lnk files Windows keeps for the taskbar) with their icons and target exe.
 unsafe fn load_pins() {
     let Some(appdata) = std::env::var_os("APPDATA") else { return };
+    let replacement = i18n::replacement_file_manager();
+    file_manager::INSTALLED.set(replacement.clone());
+    PINS.with_borrow_mut(|pins| pins.drain(..).for_each(|p| { DestroyIcon(p.icon); }));
     let dir = PathBuf::from(appdata).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
     let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))).collect();
     files.sort();
@@ -1467,22 +1475,39 @@ unsafe fn load_pins() {
     // an order the user set (Move left / right) wins; pins not in it keep the order above, after the listed ones
     let order: Vec<String> = std::fs::read_to_string(pin_order_file()).unwrap_or_default().lines().map(|l| l.to_lowercase()).collect();
     files.sort_by_key(|f| order.iter().position(|n| *n == f.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).unwrap_or(usize::MAX));
+    let suppressed = std::fs::read_to_string(unpinned_file()).unwrap_or_default().lines().any(|s| s == file_manager::UNPINNED);
+    PINS.set(load_pin_files(files, replacement.as_deref(), suppressed));
+    // once: a File Explorer pin for a new install, unless the user's original pin already fills that slot
+    let marker = appdata_file("topbar-explorer-pin.txt");
+    if let Some(rx) = i18n::file_manager().filter(|_| !marker.exists()) {
+        if !suppressed && !PINS.with_borrow(|pins| pins.iter().any(|p| p.file_manager)) {
+            pin_exe(&rx.to_string_lossy(), "");
+        }
+        let _ = std::fs::write(marker, "1");
+    }
+}
+
+unsafe fn load_pin_files(files: Vec<PathBuf>, replacement: Option<&std::path::Path>, mut manager_seen: bool) -> Vec<Pin> {
+    let mut pins = Vec::new();
     for f in files {
         let lnk = wide(&f.to_string_lossy());
         let target = lnk_target(&lnk);
-        let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
-        let icon = lnk_icon(&lnk, &target);
         let args = lnk_args(&lnk);
         let aumid = lnk_aumid(&lnk).to_lowercase();
-        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target, args, aumid, icon }));
+        if let Some(rx) = replacement.filter(|rx| file_manager::is_alias(Some(&lnk), &target, &args, &aumid, rx)) {
+            if !manager_seen {
+                let target = rx.to_string_lossy().into_owned();
+                let icon = lnk_icon(&wide(&target), &target);
+                pins.push(Pin { lnk, target: target.to_lowercase(), args, aumid, icon, file_manager: true });
+                manager_seen = true;
+            }
+        } else {
+            let target = fix_msix_pin(&lnk, &target).unwrap_or(target);
+            let icon = lnk_icon(&lnk, &target);
+            pins.push(Pin { lnk, target, args, aumid, icon, file_manager: false });
+        }
     }
-    // once: a File Explorer button for the installed file manager (the marker keeps an unpinned one gone)
-    let marker = appdata_file("topbar-explorer-pin.txt");
-    let rx = std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe"));
-    if let Some(rx) = rx.filter(|rx| rx.is_file() && !marker.exists()) {
-        pin_exe(&rx.to_string_lossy(), "");
-        let _ = std::fs::write(marker, "1");
-    }
+    pins
 }
 
 /// The exe the File Explorer pin stands for (lower-case): its icon location, "%windir%\explorer.exe".
@@ -1490,9 +1515,7 @@ fn file_explorer_exe() -> String {
     expand_env(r"%windir%\explorer.exe").to_lowercase()
 }
 
-/// The windows of WinRust's file manager belong to the File Explorer pin when there is one: that pin is what the user clicks
-/// to open "Explorer" here, and only windows of explorer.exe matched it, so its button never showed them (a minimized
-/// window looked gone and the click started a second one). Without such a pin they keep their own exe's button.
+/// Keep the original pin matching for standalone installs that do not replace the Windows shell.
 fn as_pinned_exe(exe: &str, explorer: &str, explorer_pinned: bool) -> String {
     if explorer_pinned && exe.ends_with(r"\rust-explorer\rust-explorer.exe") { explorer.to_string() } else { exe.to_string() }
 }
@@ -1517,23 +1540,36 @@ fn pin_of_other_exe(target: &str, args: &str, aumid: &str, exe: &str, id: &str) 
 }
 
 fn refresh_buttons() {
+    if file_manager::replacement() != i18n::replacement_file_manager() {
+        unsafe { load_pins(); }
+    }
     let mut wins: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect), &mut wins as *mut _ as LPARAM) };
+    BTNS.set(build_buttons(wins));
+}
+
+fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     let mut btns = vec![Btn { pin: None, wins: vec![], icon: null_mut() }];
     PINS.with_borrow(|pins| btns.extend((0..pins.len()).map(|i| Btn { pin: Some(i), wins: vec![], icon: null_mut() })));
+    let active = file_manager::replacement().is_some();
+    let manager = PINS.with_borrow(|p| p.iter().position(|p| p.file_manager));
     let mut loose: Vec<HWND> = Vec::new();
     let explorer = file_explorer_exe();
-    let explorer_pinned = PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
+    let explorer_pinned = !active && PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
     for w in wins {
         let exe = unsafe { exe_of(w) };
+        if active && unsafe { file_manager::window(w, &exe) } {
+            if let Some(i) = manager { btns[1 + i].wins.push(w); } else { loose.push(w); }
+            continue;
+        }
         let exe = as_pinned_exe(&exe, &explorer, explorer_pinned);
         // pins of one exe (two browser profiles, #132) tell their windows apart by AppUserModelID; a pin or window without one
         // takes any window of its exe
         let pin = PINS.with_borrow(|p| {
-            let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].target.is_empty() && p[i].target == exe).collect();
+            let mine: Vec<usize> = (0..p.len()).filter(|&i| !p[i].file_manager && !p[i].target.is_empty() && p[i].target == exe).collect();
             let id = unsafe { win_meta(w).0 };
             if mine.is_empty() {
-                return (0..p.len()).find(|&i| pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
+                return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
             }
             mine.iter().copied().find(|&i| !id.is_empty() && p[i].aumid == id).or_else(|| mine.iter().copied().find(|&i| id.is_empty() || p[i].aumid.is_empty()))
         });
@@ -1551,7 +1587,8 @@ fn refresh_buttons() {
             // windows of one app share a button (a click then offers the list); generic hosts (Store apps, java...) stay apart (#90)
             // the window's own AppUserModelID is part of the key: a web app installed from Brave runs as brave.exe too (#118, #117)
             let exe = unsafe { exe_of(w) };
-            let key = format!("{exe}|{}", unsafe { win_meta(w).0 });
+            let key = if active && unsafe { file_manager::window(w, &exe) } { file_manager::UNPINNED.to_string() }
+                else { format!("{exe}|{}", unsafe { win_meta(w).0 }) };
             let same = (!exe.is_empty() && !is_host(&exe)).then(|| keys.iter().position(|k| *k == key)).flatten();
             match same {
                 Some(i) => btns[i].wins.push(w),
@@ -1568,7 +1605,7 @@ fn refresh_buttons() {
         for key in &keys { if !order.contains(key) { order.push(key.clone()); } }
         btns[1..].sort_by_key(|b| key_for_button(b).and_then(|key| order.iter().position(|x| *x == key)).unwrap_or(usize::MAX));
     });
-    BTNS.set(btns);
+    btns
 }
 
 thread_local! {
@@ -2450,6 +2487,7 @@ unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
+    PINS.with_borrow(|pins| pins.iter().for_each(|p| (p.icon as usize, p.file_manager).hash(&mut h)));
     (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
@@ -2894,6 +2932,10 @@ unsafe fn open(path: &[u16]) {
     if p.to_lowercase().starts_with("ms-settings:") {
         return winrust_common::settings::open(&p); // needs Explorer as shell: it is started for the time Settings is open
     }
+    if let Some(exe) = file_manager::replacement() && let Some(target) = file_manager::target(&p, &exe) {
+        target.launch(&exe, false);
+        return;
+    }
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
     let aumid = if p.to_lowercase().starts_with(r"shell:appsfolder\") { Some(p[r"shell:appsfolder\".len()..].to_string()) } else { msix_app_id(&p) };
@@ -2956,10 +2998,11 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     }
     let (wins, pin, bicon) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin, b.icon)).unwrap_or((vec![], None, null_mut())));
     let exe = wins.first().map(|&w| exe_of(w)).unwrap_or_default();
-    let (lnk, picon) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon)))).unwrap_or_default();
-    let launch = if lnk.is_empty() { exe.clone() } else { lnk.clone() };
+    let (lnk, picon, manager_pin) = pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| (wstr_of(&x.lnk), x.icon, x.file_manager)))).unwrap_or_default();
+    let manager = file_manager::replacement().filter(|_| manager_pin || (pin.is_none() && wins.first().is_some_and(|&w| file_manager::window(w, &exe))));
+    let launch = if let Some(rx) = &manager { rx.to_string_lossy().into_owned() } else if lnk.is_empty() { exe.clone() } else { lnk.clone() };
     let stem = std::path::Path::new(&launch).file_stem().unwrap_or_default().to_string_lossy().to_string();
-    let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
+    let name: String = if manager.is_some() { file_manager::NAME.into() } else { stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect() };
     let sub = match (wins.len(), pin.is_some()) {
         (0, _) => t!("Закреплено · не запущено", "Pinned · not running", ja: "固定済み · 未起動", pt: "Fixado · não está em execução", zh: "已固定 · 未运行").to_string(),
         (n, true) => tf!("Закреплено · {}", "Pinned · {}", ja: "固定済み · {}", pt: "Fixado · {}", zh: "已固定 · {}", windows_ru(n)),
@@ -3011,11 +3054,14 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
             Some(A::Win(w)) => {
                 bring(w);
             }
-            Some(A::Open) => open(&wide(&launch)),
+            Some(A::Open) => {
+                if let Some(rx) = &manager { open_file_manager(rx, !wins.is_empty()); } else { open(&wide(&launch)); }
+            }
             Some(A::Pin) => {
                 // by path, not by the index seen when the menu opened: PINS may have changed meanwhile
                 match PINS.with_borrow(|p| p.iter().position(|x| !lnk.is_empty() && wstr_of(&x.lnk) == lnk)) {
                     Some(p) => unpin(p),
+                    None if lnk.is_empty() && manager.is_some() => pin_exe(&launch, ""),
                     None if lnk.is_empty() => pin_exe(&exe, &proc_args(first_pid)),
                     None => {}
                 }
@@ -3105,8 +3151,25 @@ fn pin_dir() -> PathBuf {
     appdata_file(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
 }
 
+fn set_manager_unpinned(unpin: bool) -> bool {
+    let file = unpinned_file();
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    if text.lines().any(|l| l == file_manager::UNPINNED) == unpin {
+        return false;
+    }
+    let mut text: String = text.lines().filter(|l| *l != file_manager::UNPINNED).map(|l| format!("{l}\n")).collect();
+    if unpin { text.push_str(file_manager::UNPINNED); text.push('\n'); }
+    std::fs::create_dir_all(appdata_file("topbar-taskband")).is_ok() && std::fs::write(file, text).is_ok()
+}
+
 unsafe fn unpin(i: usize) {
     let Some(p) = PINS.with_borrow_mut(|p| (i < p.len()).then(|| p.remove(i))) else { return };
+    if p.file_manager {
+        // Leave the original shortcuts usable in Windows and if replacement is disabled.
+        if set_manager_unpinned(true) { DestroyIcon(p.icon); }
+        else { PINS.with_borrow_mut(|pins| pins.insert(i, p)); }
+        return;
+    }
     let n = p.lnk.iter().position(|&c| c == 0).unwrap_or(p.lnk.len());
     // remembered, or the next start would bring it back from the Windows taskbar's list
     let key = pin_key(&p.lnk);
@@ -3152,10 +3215,21 @@ fn proc_args(pid: u32) -> String {
 /// A dropped .lnk is copied as it is, so its arguments (browser profile) and icon stay. Already pinned (same target and
 /// arguments) = nothing.
 unsafe fn pin_exe(path: &str, args: &str) {
-    let is_lnk = path.to_lowercase().ends_with(".lnk");
+    let mut is_lnk = path.to_lowercase().ends_with(".lnk");
     // targets are compared with exe_of(), which is lower-case
-    let exe = if is_lnk { lnk_target(&wide(path)) } else { path.to_lowercase() };
+    let mut exe = if is_lnk { lnk_target(&wide(path)) } else { path.to_lowercase() };
     let args = if is_lnk { lnk_args(&wide(path)) } else { args.to_string() };
+    let manager = file_manager::replacement().filter(|rx| {
+        let lnk = is_lnk.then(|| wide(path));
+        let aumid = lnk.as_deref().map_or_else(String::new, |lnk| lnk_aumid(lnk));
+        file_manager::is_alias(lnk.as_deref(), &exe, &args, &aumid, rx)
+    });
+    if let Some(rx) = &manager {
+        if set_manager_unpinned(false) { load_pins(); }
+        if PINS.with_borrow(|p| p.iter().any(|p| p.file_manager)) { return; }
+        exe = rx.to_string_lossy().to_lowercase();
+        is_lnk = false;
+    }
     let exe = exe.as_str();
     if exe.is_empty() || PINS.with_borrow(|p| p.iter().any(|p| p.target == exe && p.args == args)) {
         return;
@@ -3185,7 +3259,7 @@ unsafe fn pin_exe(path: &str, args: &str) {
             let _ = std::fs::write(unpinned_file(), t.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect::<String>());
         }
         let icon = lnk_icon(&lnk, exe);
-        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon }));
+        PINS.with_borrow_mut(|p| p.push(Pin { lnk, target: exe.to_string(), args, aumid: String::new(), icon, file_manager: manager.is_some() }));
     }
 }
 
@@ -3546,13 +3620,24 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(),
         1.. => {
-            let (wins, lnk) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone()))))).unwrap_or_default());
+            let (wins, pin) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin))).unwrap_or_default();
             match (wins.first(), left) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
-                (None, true) => lnk.iter().for_each(|l| {
-                    PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
-                    open(l)
-                }),
+                (None, true) => {
+                    let launch = PINS.with_borrow_mut(|pins| pin.and_then(|i| pins.get_mut(i)).map(|p| {
+                        if !p.file_manager {
+                            p.target = fix_msix_pin(&p.lnk, &p.target).unwrap_or(std::mem::take(&mut p.target));
+                        }
+                        (p.file_manager, p.lnk.clone())
+                    }));
+                    if let Some((manager, lnk)) = launch {
+                        if manager {
+                            if let Some(exe) = file_manager::replacement() { open_file_manager(&exe, false); }
+                        } else {
+                            open(&lnk);
+                        }
+                    }
+                }
                 (Some(&w), false) => close_window(w), // right / middle click
                 // several windows of one app: pick which one (the same list the right-click menu opens with)
                 (Some(_), true) if wins.len() > 1 => app_menu(BAR.load(Relaxed) as HWND, h),
@@ -3571,6 +3656,11 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         _ => {}
     }
+}
+
+unsafe fn open_file_manager(exe: &std::path::Path, new_window: bool) {
+    AllowSetForegroundWindow(u32::MAX);
+    i18n::files::Target::Default.launch(exe, new_window);
 }
 
 #[repr(C)]

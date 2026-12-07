@@ -1,4 +1,4 @@
-// rust-explorer [path]  — file manager window (Explorer replacement).
+// rust-explorer [path] [--new-window] — file manager window (Explorer replacement).
 // Virtual list (LVS_OWNERDATA, only visible rows are asked for text/icon), system icons, tabs,
 // IFileOperation (recycle bin / undo / elevation prompts), real shell context menu with submenus, OLE drag and drop.
 // Keys: Enter open, Backspace up, F2 rename, Del recycle, Ctrl+C/X/V copy/cut/paste, Ctrl+N new folder,
@@ -762,7 +762,11 @@ unsafe fn bg_menu(h: HWND) {
 /// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
 /// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
 fn start_target() -> (PathBuf, Option<String>) {
-    let mut a = env::args().skip(1);
+    parse_start_target(env::args().skip(1))
+}
+
+fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<String>) {
+    let mut a = args.filter(|arg| arg != "--new-window");
     let mut p = a.next().unwrap_or_default();
     if p.to_lowercase().starts_with("/select,") || p.to_lowercase().starts_with("--select") {
         p = p.get(8..).unwrap_or("").trim_start_matches(',').to_string();
@@ -2657,7 +2661,8 @@ fn main() {
         }
         return;
     }
-    if !bin && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
+    let new_window = env::args().skip(1).any(|arg| arg == "--new-window");
+    if !bin && !new_window && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
     unsafe {
         SetProcessDPIAware(); // sharp text at any scaling; every size below goes through ui::sc
@@ -2722,6 +2727,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_window_keeps_the_default_folder_and_file_selection() {
+        use std::path::PathBuf;
+        let parse = |args: &[&str]| super::parse_start_target(args.iter().map(|a| (*a).to_string()));
+        assert_eq!(parse(&["--new-window"]), (PathBuf::from(r"C:\"), None));
+        assert_eq!(parse(&[r"D:\my folder", "--new-window"]), (PathBuf::from(r"D:\my folder"), None));
+        assert_eq!(parse(&["--select", "Cargo.toml", "--new-window"]),
+            (PathBuf::new(), Some("Cargo.toml".into())));
+    }
     #[test]
     fn a_tab_request_names_the_folder_and_the_file() {
         assert_eq!(super::parse_tab("C:\\a\0b.txt"), Some(("C:\\a".into(), Some("b.txt".into()))));

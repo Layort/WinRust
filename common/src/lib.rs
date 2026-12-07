@@ -13,6 +13,7 @@ use std::{
 pub mod desktop;
 pub mod eco;
 pub mod fg;
+pub mod files;
 pub mod journal;
 pub mod launch;
 pub mod mem;
@@ -44,6 +45,11 @@ pub fn utf8_console() {
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
     std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+}
+
+/// Redirect Windows Explorer entry points only while the replacement is enabled.
+pub fn replacement_file_manager() -> Option<PathBuf> {
+    (reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)).then(file_manager).flatten()
 }
 
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
