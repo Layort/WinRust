@@ -51,14 +51,21 @@ pub unsafe fn submenu(m: HMENU, glyph: &'static str, label: &str, sub: HMENU) {
 
 /// Shows the menu at the pointer and returns the picked id (0: none). Destroys the menu.
 pub unsafe fn track(h: HWND, m: HMENU) -> i32 {
+    track_at(h, m, None)
+}
+
+pub unsafe fn track_at(h: HWND, m: HMENU, at: Option<POINT>) -> i32 {
     let bg = CreateSolidBrush(pal().bg);
     let mut info: MENUINFO = std::mem::zeroed();
     info.cbSize = size_of::<MENUINFO>() as u32;
     info.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
     info.hbrBack = bg;
     SetMenuInfo(m, &info);
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
+    let pt = at.unwrap_or_else(|| {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        pt
+    });
     let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
     DestroyMenu(m);
     DeleteObject(bg as _);

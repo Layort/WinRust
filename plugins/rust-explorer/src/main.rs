@@ -544,7 +544,7 @@ fn open_code(what: &Path) {
 }
 
 /// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
-fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
+fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if zipx::split_zip(dir).is_some() { return zip_menu(h, paths); }
     let mut extra = vec![
         (MENU_CMD, t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符")),
@@ -558,13 +558,13 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
     if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名"))); }
     if let [p] = paths { if p.is_dir() { extra.push((MENU_PIN, if ui::pins().contains(p) { t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定") } else { t!("Закрепить в быстром доступе", "Pin to Quick access", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问") })); } }
-    let picked = sh::show(h, paths, if jobs::busy() || paths.iter().any(sh::is_portable) { &[] } else { &extra }).ok().flatten();
+    let picked = sh::show(h, paths, if jobs::busy() || paths.iter().any(sh::is_portable) { &[] } else { &extra }, at);
     match picked {
-        Some(MENU_CMD) => open_cmd(match paths { [p] if p.is_dir() => p.as_path(), _ => dir }),
-        Some(MENU_TERM) => open_term(match paths { [p] if p.is_dir() => p.as_path(), _ => dir }),
-        Some(MENU_CODE) => open_code(&paths[0]),
-        Some(MENU_PIN) => ui::toggle_pin(&paths[0]),
-        Some(MENU_RENAME) => unsafe {
+        Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(match paths { [p] if p.is_dir() => p.as_path(), _ => dir }),
+        Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(match paths { [p] if p.is_dir() => p.as_path(), _ => dir }),
+        Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(&paths[0]),
+        Ok(sh::MenuChoice::Custom(MENU_PIN)) => ui::toggle_pin(&paths[0]),
+        Ok(sh::MenuChoice::Custom(MENU_RENAME)) => unsafe {
             let (list, ..) = selected();
             let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
             if i >= 0 {
@@ -572,12 +572,13 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
                 put(list, LVM_EDITLABELW, i as usize, 0);
             }
         },
-        Some(MENU_ZIP) => {
+        Ok(sh::MenuChoice::Custom(MENU_ZIP)) => {
             let base = if paths.len() == 1 { paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { dir.file_name().map_or("Archive".into(), |n| n.to_string_lossy().into_owned()) };
             let dest = jobs::free_name(dir, &format!("{base}.zip"), false);
             jobs::zip(h as isize, paths.to_vec(), dest);
         }
-        Some(MENU_EXTRACT) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
+        Ok(sh::MenuChoice::Custom(MENU_EXTRACT)) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
+        Ok(sh::MenuChoice::Dismissed) | Err(_) if desk() => {}, // keep the desktop selection when no command ran
         _ => reload(h),
     }
 }
@@ -658,7 +659,7 @@ fn set_icons_hidden(hide: bool) {
 
 /// Right click on empty space: the folder's own menu.
 #[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn bg_menu(h: HWND) {
+unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     let m = CreatePopupMenu();
     menu::item(m, 1, "\u{E8F4}", t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹"), false);
     menu::item(m, 2, "\u{E8A5}", t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件"), false);
@@ -709,7 +710,7 @@ unsafe fn bg_menu(h: HWND) {
     let disk = tool("wiztree");
     if disk.is_some() { menu::item(m, 6, "\u{EDA2}", t!("Занятое место (WinRust Disk)", "Disk usage (WinRust Disk)", ja: "ディスク使用量 (WinRust Disk)", pt: "Uso do disco (WinRust Disk)", zh: "磁盘占用（WinRust Disk）"), false); }
     menu::item(m, 5, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性"), false);
-    let id = menu::track(h, m);
+    let id = menu::track_at(h, m, at);
     let dir = cur_dir();
     match id {
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
@@ -1552,7 +1553,9 @@ mod sh {
         });
     }
 
-    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)]) -> Result<Option<u32>> {
+    pub enum MenuChoice { Dismissed, Shell, Custom(u32) }
+
+    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<super::POINT>) -> Result<MenuChoice> {
         unsafe {
             let hwnd = HWND(h);
             let cm: IContextMenu = ui(hwnd, paths)?;
@@ -1570,12 +1573,12 @@ mod sh {
             }
             CM2.set(cm.cast::<IContextMenu2>().ok());
             let mut pt = POINT::default();
-            GetCursorPos(&mut pt)?;
+            if let Some(at) = at { pt = POINT { x: at.x, y: at.y }; } else { GetCursorPos(&mut pt)?; }
             let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
             CM2.set(None);
-            if extra.iter().any(|e| e.0 as i32 == id) {
+            if id == 0 || extra.iter().any(|e| e.0 as i32 == id) {
                 DestroyMenu(menu)?;
-                return Ok(Some(id as u32));
+                return Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) });
             }
             if id > 0 {
                 // ptInvoke: without it dialogs the shell opens ("Open with" > choose another app) land off screen
@@ -1593,7 +1596,7 @@ mod sh {
                 keep_on_screen(before);
             }
             DestroyMenu(menu)?;
-            Ok(None)
+            Ok(MenuChoice::Shell)
         }
     }
 
@@ -2076,6 +2079,67 @@ mod desk {
         true
     }
 
+    /// Route context-menu keys on the desktop's native list without intercepting the rename editor.
+    pub unsafe fn context_key(msg: &MSG) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_F10, VK_SHIFT};
+        let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) { return false; }
+        let vk = msg.wParam as u16;
+        if vk != VK_APPS && !(vk == VK_F10 && GetKeyState(VK_SHIFT as i32) < 0) { return false; }
+
+        let list = ST.with_borrow(|st| st.list);
+        let desktop = GetParent(list);
+        if msg.hwnd != list && msg.hwnd != desktop { return false; }
+        if down && msg.lParam & (1 << 30) == 0 {
+            SendMessageW(desktop, WM_CONTEXTMENU, msg.hwnd as usize, -1);
+        }
+        true
+    }
+
+    /// The desktop's own context menu. An empty click is not an item click even if a previous selection remains.
+    pub unsafe fn context_menu(h: HWND, list: HWND, lp: LPARAM) {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        let (row, at) = if lp == -1 {
+            let mut row = -1;
+            if IsWindowVisible(list) != 0 {
+                row = put(list, LVM_GETNEXTITEM, usize::MAX, (LVNI_FOCUSED | LVNI_SELECTED) as isize);
+                if row < 0 { row = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); }
+            }
+            let mut rc = RECT { left: LVIR_LABEL as i32, ..Default::default() };
+            let mut at = POINT { x: ui::sc(12), y: desk_top() };
+            if row >= 0 && put(list, LVM_GETITEMRECT, row as usize, &mut rc as *mut _ as isize) != 0 {
+                at = POINT { x: rc.left, y: rc.bottom };
+                ClientToScreen(list, &mut at);
+            } else {
+                ClientToScreen(h, &mut at);
+            }
+            (row, at)
+        } else {
+            let at = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            let mut hit = LVHITTESTINFO { pt: at, ..Default::default() };
+            ScreenToClient(list, &mut hit.pt);
+            let row = if IsWindowVisible(list) != 0 {
+                let index = put(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+                if hit.flags & (LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON) != 0 { index } else { -1 }
+            } else { -1 };
+            (row, at)
+        };
+        if row < 0 {
+            bg_menu(h, Some(at));
+        } else if ST.with_borrow(|st| st.rows.get(row as usize).is_some_and(|r| r.name == BIN)) {
+            let _ = sh::show(h, &[BIN.into()], &[], Some(at));
+        } else {
+            if put(list, LVM_GETITEMSTATE, row as usize, LVIS_SELECTED as isize) == 0 {
+                let mut item = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..Default::default() };
+                put(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+                item.state = LVIS_SELECTED | LVIS_FOCUSED;
+                put(list, LVM_SETITEMSTATE, row as usize, &item as *const _ as isize);
+            }
+            let (_, dir, paths) = selected();
+            if !paths.is_empty() { item_menu(h, &dir, &paths, Some(at)); }
+        }
+    }
+
     /// WorkerW without a wallpaper in it shows the picture wallpaper, like the desktop behind it.
     pub unsafe extern "system" fn workerw_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if m == WM_ERASEBKGND {
@@ -2331,9 +2395,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         }
                     }
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { load(h, p); } } } // a folder in the left pane
-                    23 => bg_menu(h), // the folder menu: a long list leaves no empty spot to right-click (#320)
+                    23 => bg_menu(h, None), // the folder menu: a long list leaves no empty spot to right-click (#320)
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
-                    22 => { if let Some(p) = ui::nav_path(lp as usize).filter(|p| !sh::is_portable(p)) { let _ = sh::show(h, &[p], &[]); ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); } } // right-click in the left pane: Eject etc.
+                    22 => { if let Some(p) = ui::nav_path(lp as usize).filter(|p| !sh::is_portable(p)) { let _ = sh::show(h, &[p], &[], None); ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); } } // right-click in the left pane: Eject etc.
                     _ => {}
                 }
                 0
@@ -2422,9 +2486,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     NM_CLICK | NM_DBLCLK if nm.hwndFrom == list && !desk() && (*(lp as *const NMITEMACTIVATE)).iItem < 0 && (nm.code == NM_CLICK) == single_click() => {
                         PostMessageW(h, WM_NAV, 4, 0);
                     }
-                    NM_RCLICK if nm.hwndFrom == list => {
+                    NM_RCLICK if nm.hwndFrom == list && !desk() => {
                         let (_, dir, paths) = selected();
-                        if !paths.is_empty() { item_menu(h, &dir, &paths); } else { bg_menu(h); }
+                        if !paths.is_empty() { item_menu(h, &dir, &paths, None); } else { bg_menu(h, None); }
                         return 1; // else WM_CONTEXTMENU opens a second menu (#262)
                     }
                     LVN_COLUMNCLICK => {
@@ -2484,7 +2548,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 put(edit, EM_SETSEL, 0, -1);
                                 return 0;
                             }
-                            0x5D if !paths.is_empty() => item_menu(h, &dir, &paths),
+                            0x5D if !desk() && !paths.is_empty() => item_menu(h, &dir, &paths, None),
                             0x43 | 0x58 if ctrl && !paths.is_empty() => { // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
                                 match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, vk == 0x58 && !in_zip()); } Err(e) => warn(h, &e) }
                                 return 0;
@@ -2592,9 +2656,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 SetFocus(list);
                 0
             }
-            // a click on the desktop itself, not on the icon list (which has its own NM_RCLICK menu): icons hidden, or
-            // a secondary monitor, where the list does not reach (#125)
-            WM_CONTEXTMENU if desk() && (icons_hidden() || wp as HWND == h) => { bg_menu(h); 0 }
+            WM_CONTEXTMENU if desk() => {
+                desk::context_menu(h, ST.with_borrow(|st| st.list), lp);
+                0
+            }
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
             // waits out a drag or an open name box
             WM_TIMER if desk() && wp == 8 => {
@@ -2708,6 +2773,7 @@ fn main() {
         }
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
+            if desk() && desk::context_key(&msg) { continue; }
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
             if msg.message == WM_SYSKEYDOWN && !desk() {
                 let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };
