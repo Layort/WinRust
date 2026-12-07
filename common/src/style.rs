@@ -74,6 +74,7 @@ fn store(s: Style) {
 /// Reads the file again now (on the "style changed" broadcast).
 pub fn reload() {
     crate::reload_lang(); // the same broadcast also announces a language switch
+    COLORS_AT.store(0, Relaxed); // apply RGB overrides before repainting for this broadcast
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
     let name = std::env::var("WINRUST_STYLE").ok().or_else(|| file().and_then(|f| std::fs::read_to_string(f).ok()));
     store(Style::parse(&name.unwrap_or_default()));

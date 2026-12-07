@@ -1,6 +1,6 @@
 ﻿//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
 //! address pill) and the status line are painted by hand (double buffered, eased hover, click flash); the file list is the
-//! native list themed dark with taller rows. Everything is scaled by the system DPI.
+//! native list themed with taller rows. Everything is scaled by the system DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
@@ -8,10 +8,38 @@ use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System:
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
+use winrust_common::style::{Pal, rgb};
 use winrust_common::{lang, Lang, t, tf};
-// sunk surfaces: darker than the window on the dark styles, white on the light one
-pub fn listbg() -> u32 { if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
-pub fn pill() -> u32 { if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+
+// Custom colours can make a nominally dark style light, or the reverse.
+fn light_palette(p: &Pal) -> bool {
+    let luma = |c: u32| (c & 255) * 2126 + ((c >> 8) & 255) * 7152 + ((c >> 16) & 255) * 722;
+    luma(p.bg) > luma(p.text)
+}
+
+#[test]
+fn explorer_surfaces_follow_the_palette_not_the_style_name() {
+    use winrust_common::style::{ALL, PALS};
+
+    for (style, palette) in ALL.into_iter().zip(PALS.iter()) {
+        assert_eq!(light_palette(palette), style.light());
+    }
+    let light_dock = Pal { bg: rgb(255, 241, 216), text: rgb(32, 28, 20), ..PALS[2] };
+    assert!(light_palette(&light_dock));
+    let dark_road = Pal { bg: light_dock.text, text: light_dock.bg, ..PALS[4] };
+    assert!(!light_palette(&dark_road));
+}
+
+pub fn listbg() -> u32 {
+    let p = pal();
+    if light_palette(p) { rgb(255, 255, 255) } else { mix(p.bg, 0, 0.22) }
+}
+
+pub fn pill() -> u32 {
+    let p = pal();
+    if light_palette(p) { mix(p.bg, p.text, 0.06) } else { mix(p.bg, 0, 0.35) }
+}
+
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const CHROME_H: i32 = 88;
@@ -154,6 +182,8 @@ pub unsafe fn restyle(h: HWND) {
         }
         1
     }
+    let brush = BRUSH.replace(0);
+    if brush != 0 { DeleteObject(brush as HGDIOBJ); }
     EnumChildWindows(h, Some(each), 0);
     // the list rows' cached fonts and the title bar follow too
     let (a, b) = FONTS.replace((0, 0));
@@ -167,13 +197,15 @@ pub unsafe fn restyle(h: HWND) {
     RedrawWindow(h, ptr::null(), ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
 }
 
-/// Dark list: themed scrollbars and header, own colours and font, taller rows.
+/// Themed scrollbars and header, own colours and font, taller rows.
 pub fn style_list(list: HWND) {
     unsafe {
-        SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
+        let light = light_palette(pal());
+        SetWindowTheme(list, w(if light { "Explorer" } else { "DarkMode_Explorer" }).as_ptr(), ptr::null());
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
-        for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
+        SetWindowTheme(hdr, w(if light { "ItemsView" } else { "DarkMode_ItemsView" }).as_ptr(), ptr::null());
+        let bg = listbg();
+        for (m, c) in [(LVM_SETBKCOLOR, bg), (LVM_SETTEXTBKCOLOR, bg), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
         SendMessageW(list, WM_SETFONT, font(14, 400, ui_face()) as usize, 1);
         row_height(list, true);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
@@ -741,11 +773,12 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             InvalidateRect(h, ptr::null(), 0);
         }
         WM_CTLCOLOREDIT => {
-            // the address box: white text on the pill's colour
+            // The native edit and its painted surround use the same surface.
             let dc = wp as HDC;
+            let bg = pill();
             SetTextColor(dc, pal().text);
-            SetBkColor(dc, pill());
-            if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
+            SetBkColor(dc, bg);
+            if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(bg) as isize); }
             return BRUSH.get();
         }
         WM_RBUTTONUP => {
