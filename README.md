@@ -120,6 +120,8 @@ The gear menu also sets the bar position (bottom, top, left or right: a side bar
 
 The choice is stored in `%ProgramData%\WinRust\style.txt`.
 
+For a teal floating dock, append the two lines from [Mist Teal](assets/themes/mist-teal.txt) to `%ProgramData%\WinRust\themes.txt` (a UTF-8 text file). Open **Bar settings → Saved looks** and pick **Mist Teal Light** or **Mist Teal Dark**.
+
 ## Benchmark
 
 One-off measurements on one machine (Windows 11 IoT Enterprise 10.0.26300, RTX 4060 Laptop, NTFS). Treat them as orders of magnitude, not lab numbers.
