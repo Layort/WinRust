@@ -46,6 +46,11 @@ pub fn file_manager() -> Option<PathBuf> {
     std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
 }
 
+/// Redirect Windows Explorer entry points only while the replacement is enabled.
+pub fn replacement_file_manager() -> Option<PathBuf> {
+    (reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)).then(file_manager).flatten()
+}
+
 /// "Show in folder": opens `path`'s folder with the file selected in the installed rust-explorer, else in Windows Explorer.
 pub fn reveal(path: &str) {
     use std::{os::windows::process::CommandExt, process::Command};
@@ -53,6 +58,18 @@ pub fn reveal(path: &str) {
         Some(rx) => Command::new(rx).raw_arg(format!("/select,\"{path}\"")).spawn(),
         None => Command::new("explorer.exe").raw_arg(format!("/select,\"{path}\"")).spawn(),
     };
+}
+
+pub const THIS_PC: &str = "shell:MyComputerFolder";
+
+pub fn is_this_pc_address(address: &str) -> bool {
+    [THIS_PC, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"]
+        .iter().any(|known| address.eq_ignore_ascii_case(known))
+}
+
+/// Open the supported This PC address in the active replacement; leave other addresses alone.
+pub fn open_this_pc(address: &str) -> bool {
+    is_this_pc_address(address) && replacement_file_manager().is_some_and(|exe| launch::executable_args(&exe, &[THIS_PC]))
 }
 
 /// The UI languages. The Windows display language by default (English if untranslated); the choice lives in %ProgramData%\WinRust\lang.txt.

@@ -42,6 +42,7 @@ thread_local! {
 
 /// The list shows search hits for `q` (None: a folder again); the pill says so instead of showing the path.
 pub fn set_search(q: Option<String>) { SEARCHING.set(q); }
+pub fn searching() -> bool { SEARCHING.with_borrow(|query| query.is_some()) }
 
 /// Folder of the path part `i` of the address pill.
 pub fn crumb_path(i: usize) -> Option<PathBuf> { CRUMBS.with_borrow(|c| c.get(i).map(|x| x.1.clone())) }
@@ -50,6 +51,7 @@ fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().p
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
+    if this_pc(dir) { return vec![(pc_label().into(), dir.to_path_buf())]; }
     let mut acc = PathBuf::new();
     dir.components().filter_map(|c| {
         acc.push(c.as_os_str());
@@ -231,7 +233,8 @@ fn items_text(k: usize) -> String {
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
-    if ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) { return CDRF_DODEFAULT as isize; }
+    let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
+    if thumbs && !drives { return CDRF_DODEFAULT as isize; }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
@@ -306,14 +309,18 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
-            let shown = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
+            let shown = if drives { drive_text(&name, 0) } else if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
             text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
-            text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
-            let kind = if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
+            let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
+            text(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
+            let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
             text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
-            if !is_dir { text(dc, &size_text(size), rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT); }
+            if drives || !is_dir {
+                let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
+                text(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT);
+            }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
         }
@@ -327,6 +334,19 @@ pub unsafe fn fit_columns(list: HWND) {
     GetClientRect(list, &mut cr);
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
     SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
+}
+
+/// This PC shows free and total space where a folder shows date and size.
+pub fn drive_columns(list: HWND, drives: bool) {
+    let date = t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期");
+    let free = t!("Свободно", "Free space", ja: "空き領域", pt: "Espaço livre", zh: "可用空间");
+    let size = t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小");
+    let cap = t!("Ёмкость", "Capacity", ja: "容量", pt: "Capacidade", zh: "容量");
+    for (i, txt) in [(1, if drives { free } else { date }), (3, if drives { cap } else { size })] {
+        let mut text = w(txt);
+        let col = LVCOLUMNW { mask: LVCF_TEXT, pszText: text.as_mut_ptr(), ..Default::default() };
+        put(list, LVM_SETCOLUMNW, i, &col as *const _ as isize);
+    }
 }
 
 /// The list row under the pointer (-1: none), kept by the list's subclass.
@@ -386,7 +406,8 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     it.pszText = buf.as_mut_ptr();
                     it.cchTextMax = 128;
                     SendMessageW(hdr, HDM_GETITEMW, i, &mut it as *mut _ as isize);
-                    let sorted = SORT_COL.load(Relaxed) == i;
+                    let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir))) && !searching();
+                    let sorted = !drives && SORT_COL.load(Relaxed) == i;
                     let arrow = if !sorted { "" } else if SORT_ASC.load(Relaxed) { "  \u{2191}" } else { "  \u{2193}" };
                     let f = font(13, if sorted { 600 } else { 400 }, ui_face()) as HFONT;
                     let of = SelectObject(dc, f);
@@ -424,7 +445,8 @@ fn layout(cw: i32, n: usize) -> Layout {
     let search = rc(view.left - sc(4) - bs, by0, view.left - sc(4), by1);
     let reload = btn(3);
     // command buttons only while the address pill keeps a usable width
-    let cmds: Vec<RECT> = if cw >= sc(900) { (4..9).map(btn).collect() } else { vec![] };
+    let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir)));
+    let cmds: Vec<RECT> = if cw >= sc(900) && !drives { (4..9).map(btn).collect() } else { vec![] };
     let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
     Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
 }
@@ -650,10 +672,10 @@ pub unsafe fn paint_status(h: HWND) {
                 n += 1;
                 if !r.dir { bytes += r.size; }
             }
-            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes)
+            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, this_pc(&s.dir) && !searching())
         })
     });
-    if let Some((n, sel, bytes)) = snap {
+    if let Some((n, sel, bytes, drives)) = snap {
         let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", s);
         let left = match (sel, bytes) {
             (0, _) => items_text(n),
@@ -672,7 +694,9 @@ pub unsafe fn paint_status(h: HWND) {
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
         text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
-        text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+        if !drives {
+            text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+        }
         SelectObject(dc, of);
         DeleteObject(f);
     }
@@ -840,6 +864,64 @@ fn wsl_distros() -> Vec<String> {
     out
 }
 
+struct Drive { root: String, title: String, kind: &'static str, cap: Option<(u64, u64)>, icon: SHSTOCKICONID }
+
+thread_local! { static DRIVES: RefCell<Vec<Drive>> = const { RefCell::new(Vec::new()) }; }
+
+fn drive_inventory() -> Vec<Drive> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    let mut drives = Vec::new();
+    unsafe {
+        let mask = GetLogicalDrives();
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 { continue; }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{letter}:\\");
+            let path = w(&root);
+            let (kind, icon) = match GetDriveTypeW(path.as_ptr()) {
+                2 => (t!("Съёмный диск", "Removable drive", ja: "リムーバブル ドライブ", pt: "Unidade removível", zh: "可移动驱动器"), SIID_DRIVEREMOVE),
+                3 => (t!("Локальный диск", "Local disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘"), SIID_DRIVEFIXED),
+                4 => (t!("Сетевой диск", "Network drive", ja: "ネットワーク ドライブ", pt: "Unidade de rede", zh: "网络驱动器"), SIID_DRIVENET),
+                5 => (t!("Оптический диск", "Optical drive", ja: "光学ドライブ", pt: "Unidade ótica", zh: "光驱"), SIID_DRIVECD),
+                6 => (t!("RAM-диск", "RAM disk", ja: "RAM ディスク", pt: "Disco RAM", zh: "内存盘"), SIID_DRIVEFIXED),
+                _ => continue,
+            };
+            // Do not query a network share's metadata: an unavailable share can stall the UI.
+            let mut label = [0u16; 64];
+            let mut cap = None;
+            if icon != SIID_DRIVENET && GetVolumeInformationW(path.as_ptr(), label.as_mut_ptr(), label.len() as u32,
+                ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0) != 0
+            {
+                let (mut free, mut total) = (0u64, 0u64);
+                if GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, ptr::null_mut()) != 0 && total > 0 {
+                    cap = Some((free, total));
+                }
+            }
+            let label = wstr(label.as_ptr());
+            let name = if label.is_empty() { kind } else { &label };
+            drives.push(Drive { root, title: format!("{name} ({letter}:)"), kind, cap, icon });
+        }
+    }
+    drives
+}
+
+pub fn drive_rows() -> Vec<Row> {
+    DRIVES.with_borrow(|drives| drives.iter().map(|d| {
+        let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        let icon = if unsafe { SHGetStockIconInfo(d.icon, SHGSI_SYSICONINDEX, &mut info) } >= 0 { info.iSysImageIndex } else { -1 };
+        Row { name: d.root.clone(), dir: true, size: 0, time: 0, icon, thumb: -1, hdr: false }
+    }).collect())
+}
+
+pub fn drive_text(root: &str, column: i32) -> String {
+    DRIVES.with_borrow(|drives| drives.iter().find(|d| d.root == root).map_or_else(String::new, |d| match column {
+        0 => d.title.clone(),
+        1 => d.cap.map_or_else(String::new, |(free, _)| size_text(free)),
+        2 => d.kind.into(),
+        _ => d.cap.map_or_else(String::new, |(_, total)| size_text(total)),
+    }))
+}
+
 pub fn nav_init(h: HWND) {
     NAVWND.set(h as isize);
     let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
@@ -865,31 +947,12 @@ pub fn nav_init(h: HWND) {
     for p in pins() {
         if p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None }); }
     }
-    v.push(head(t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑")));
-    unsafe {
-        use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
-        let mask = GetLogicalDrives();
-        for i in 0..26u32 {
-            if mask & (1 << i) == 0 { continue; }
-            let letter = (b'A' + i as u8) as char;
-            let root = format!("{letter}:\\");
-            // fixed and removable disks only: asking a dead network share for its label would stall the window
-            let ty = GetDriveTypeW(w(&root).as_ptr());
-            if ty == 4 {
-                // a mapped network drive: listed without label and size, they would stall the window while a share is down
-                v.push(NavItem { title: tf!("Сетевой диск ({}:)", "Network Drive ({}:)", ja: "ネットワーク ドライブ ({}:)", pt: "Unidade de rede ({}:)", zh: "网络驱动器（{}:）", letter), path: PathBuf::from(root), glyph: "\u{E8CE}", cap: None });
-                continue;
-            }
-            if !matches!(ty, 2 | 3) { continue; }
-            let mut label = [0u16; 64];
-            let ok = GetVolumeInformationW(w(&root).as_ptr(), label.as_mut_ptr(), 64, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
-            let name = if ok != 0 { wstr(label.as_ptr()) } else { String::new() };
-            let (mut free, mut total) = (0u64, 0u64);
-            let cap = (GetDiskFreeSpaceExW(w(&root).as_ptr(), &mut free, &mut total, ptr::null_mut()) != 0 && total > 0).then_some((free, total));
-            let base = if name.is_empty() { t!("Локальный диск", "Local Disk", ja: "ローカル ディスク", pt: "Disco local", zh: "本地磁盘") } else { &name };
-            v.push(NavItem { title: format!("{base} ({letter}:)"), path: PathBuf::from(root), glyph: "\u{EDA2}", cap });
-        }
-    }
+    v.push(NavItem { title: pc_label().into(), path: THIS_PC.into(), glyph: "\u{E7F4}", cap: None });
+    let drives = drive_inventory();
+    v.extend(drives.iter().map(|d| NavItem {
+        title: d.title.clone(), path: PathBuf::from(&d.root), glyph: if d.icon == SIID_DRIVENET { "\u{E8CE}" } else { "\u{EDA2}" }, cap: d.cap,
+    }));
+    DRIVES.set(drives);
     for d in wsl_distros() {
         v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
     }

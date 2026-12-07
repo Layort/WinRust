@@ -19,7 +19,7 @@
 //   drag-to-position / auto-arrange, items from the public desktop can't be renamed.
 #![windows_subsystem = "windows"]
 use std::{cell::RefCell, env, fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
-use winrust_common::{t, tf};
+use winrust_common::{t, tf, THIS_PC, is_this_pc_address};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
 
 mod zipx; // our own ZIP engine (deflate, inflate, container)
@@ -659,6 +659,12 @@ fn set_icons_hidden(hide: bool) {
 /// Right click on empty space: the folder's own menu.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn bg_menu(h: HWND) {
+    if this_pc(&cur_dir()) {
+        let menu = CreatePopupMenu();
+        menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新"), false);
+        if menu::track(h, menu) == 1 { ui::nav_refresh(); reload(h); }
+        return;
+    }
     let m = CreatePopupMenu();
     menu::item(m, 1, "\u{E8F4}", t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹"), false);
     menu::item(m, 2, "\u{E8A5}", t!("Новый текстовый файл", "New text file", ja: "新しいテキスト ドキュメント", pt: "Novo arquivo de texto", zh: "新建文本文件"), false);
@@ -784,8 +790,8 @@ fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
 /// Hands this start's folder to the open window as a new tab; false = there is none, or it does not answer.
 fn give_to_open_window() -> bool {
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    let (dir, name) = start_target();
-    let dir = if sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+    let (dir, name) = window_target();
+    let dir = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
     let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
     unsafe {
         let open = FindWindowW(w("RustExplorer").as_ptr(), ptr::null());
@@ -891,13 +897,49 @@ fn find_row(len: usize, start: usize, typed: &str, name_at: impl Fn(usize) -> Op
     (0..len).map(|k| (start.min(len) + k) % len).find(|&i| name_at(i).is_some_and(|n| n.to_lowercase().starts_with(&typed)))
 }
 
+fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
+fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑") }
+fn address_text(path: &Path) -> String {
+    if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
+}
+
+fn window_target() -> (PathBuf, Option<String>) {
+    if namespace_target().as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) } else { start_target() }
+}
+
+fn up_target(path: &Path) -> Option<PathBuf> {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+        .or_else(|| path.has_root().then(|| THIS_PC.into()))
+}
+
+#[cfg(test)]
+#[test]
+fn this_pc_addresses_and_navigation_stay_in_the_supported_drive_view() {
+    for alias in [THIS_PC, "SHELL:mycomputerfolder", "::{20d04fe0-3aea-1069-a2d8-08002b30309d}", "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"] {
+        assert!(is_this_pc_address(alias));
+    }
+    for other in ["shell:ControlPanelFolder", "shell:RecycleBinFolder", "shell:MyComputerFolder\\", r"C:\"] {
+        assert!(!is_this_pc_address(other));
+    }
+    assert_eq!(up_target(Path::new(r"C:\")), Some(THIS_PC.into()));
+    assert_eq!(up_target(Path::new(THIS_PC)), None);
+}
+
+fn showing_drives() -> bool { !ui::searching() && this_pc(&cur_dir()) }
+
+fn drive_at(i: isize) -> Option<PathBuf> {
+    ST.with_borrow(|st| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).map(|r| PathBuf::from(&r.name)))
+}
+
 fn label(dir: &PathBuf) -> String {
+    if this_pc(dir) { return pc_label().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Rows of `dir`, folders first. Desktop mode merges the public desktop (absolute names) and hides hidden files.
 /// None = `dir` itself is unreadable.
 fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
+    if this_pc(dir) { return Some(ui::drive_rows()); }
     if sh::is_portable(dir) {
         let mut rows: Vec<Row> = sh::portable_rows(dir)?.into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }).collect();
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
@@ -933,7 +975,7 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
 /// Never call with ST borrowed: the list sends GETDISPINFO back into the window proc.
 fn load(h: HWND, dir: PathBuf) {
     let Some(rows) = rows_of(&dir) else { return };
-    if !desk() { unsafe { SetWindowTextW(h, w(&dir.to_string_lossy()).as_ptr()) }; }
+    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
     let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
@@ -941,9 +983,10 @@ fn load(h: HWND, dir: PathBuf) {
         if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
         (st.list, st.tab, st.edit, st.active, st.rows.len())
     });
-    unsafe { SetWindowTextW(edit, w(&dir.to_string_lossy()).as_ptr()) };
+    unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
     shellwin::navigated(&dir);
     ui::set_search(None); // a folder again: the pill shows its path
+    if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
     reset_thumbs();
@@ -956,7 +999,19 @@ fn load(h: HWND, dir: PathBuf) {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
-    folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
+    if !this_pc(&dir) {
+        folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
+    }
+}
+
+fn list_view(list: HWND, drives: bool) {
+    ui::drive_columns(list, drives);
+    let thumbs = ST.with_borrow(|st| st.thumbs) && !drives;
+    let mode = if thumbs { LV_VIEW_ICON } else { LV_VIEW_DETAILS };
+    if put(list, LVM_GETVIEW, 0, 0) != mode as isize {
+        ui::row_height(list, !thumbs);
+        put(list, LVM_SETVIEW, mode as usize, 0);
+    }
 }
 
 /// Asks the rust-search service of drive `d` (see plugins/rust-search): terms in, one path per line out.
@@ -1004,6 +1059,7 @@ fn search(h: HWND, q: &str) {
     ui::set_search(Some(q.to_string()));
     unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
+    list_view(list, false);
     reset_thumbs();
     put(list, LVM_DELETEALLITEMS, 0, 0);
     put(list, LVM_SETITEMCOUNT, n, 0);
@@ -1082,6 +1138,8 @@ fn reload(h: HWND) { load(h, cur_dir()); }
 /// (list, current dir, full paths of the selected rows)
 fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
     ST.with_borrow(|st| {
+        // Drive roots are destinations, not ordinary rows you can cut, rename or delete.
+        if this_pc(&st.dir) && !ui::searching() { return (st.list, st.dir.clone(), Vec::new()); }
         let (mut sel, mut i) = (vec![], -1isize);
         loop {
             i = put(st.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
@@ -1136,6 +1194,7 @@ fn tab_close_at(h: HWND, i: usize) {
 }
 
 fn toggle_view(h: HWND) {
+    if this_pc(&cur_dir()) && !ui::searching() { return; }
     let (list, on) = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; (st.list, st.thumbs) });
     THUMBS.store(on, Relaxed);
     ui::row_height(list, !on);
@@ -1673,7 +1732,7 @@ mod sh {
                 unsafe { ScreenToClient(nav as _, &mut p) };
                 let hit = super::ui::nav_at(p.y);
                 super::ui::nav_hot(hit.as_ref().map_or(-1, |h| h.0 as i32));
-                return hit.map(|h| h.1);
+                return hit.map(|h| h.1).filter(|p| !super::this_pc(p));
             }
             let list = super::ST.with_borrow(|st| st.list);
             unsafe { ScreenToClient(list, &mut p) };
@@ -1685,7 +1744,10 @@ mod sh {
             let row = row.filter(|t| !self.dragged.borrow().contains(t));
             self.light(if row.is_some() { i } else { -1 });
             if super::in_zip() { return None; } // nothing can be dropped into an archive
-            Some(row.unwrap_or_else(super::cur_dir))
+            row.or_else(|| {
+                let dir = super::cur_dir();
+                (!super::this_pc(&dir)).then_some(dir)
+            })
         }
 
         fn light(&self, i: isize) {
@@ -2228,7 +2290,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 // live wallpaper: the list is see-through (colour key), so over empty desktop OLE finds the wallpaper window under it,
                 // and walks up from there to the desktop window: it must accept the drop too
                 if desk() { let _ = sh::register_drop(h as _, h as isize); }
-                let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { start_target() };
+                let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { window_target() };
                 load(h, start);
                 // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
                 if let Some(name) = pick { PostMessageW(h, WM_SELECT, Box::into_raw(Box::new(name)) as usize, 0); }
@@ -2313,7 +2375,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     3 => tab_new(),
                     4 => nav(h, true),
                     5 => nav(h, false),
-                    6 => { if let Some(p) = cur_dir().parent() { load(h, p.to_path_buf()) } }
+                    6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
                     7 => { ui::nav_refresh(); reload(h) }
                     8 => toggle_view(h),
                     9 => search_focus(),
@@ -2321,8 +2383,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let (list, dir, paths) = selected();
                         match wp {
                             10 | 11 if !paths.is_empty() => match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, wp == 10 && !in_zip()); } Err(e) => warn(h, &e) },
-                            12 => { paste(h, &dir); reload(h); }
-                            13 if !in_zip() => {
+                            12 if !this_pc(&dir) => { paste(h, &dir); reload(h); }
+                            13 if !this_pc(&dir) && !in_zip() => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 { SetFocus(list); put(list, LVM_EDITLABELW, i as usize, 0); }
                             }
@@ -2333,13 +2395,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { load(h, p); } } } // a folder in the left pane
                     23 => bg_menu(h), // the folder menu: a long list leaves no empty spot to right-click (#320)
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
-                    22 => { if let Some(p) = ui::nav_path(lp as usize).filter(|p| !sh::is_portable(p)) { let _ = sh::show(h, &[p], &[]); ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); } } // right-click in the left pane: Eject etc.
+                    22 => { if let Some(p) = ui::nav_path(lp as usize).filter(|p| !this_pc(p) && !sh::is_portable(p)) { let _ = sh::show(h, &[p], &[]); ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); } } // right-click in the left pane: Eject etc.
                     _ => {}
                 }
                 0
             }
             // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): the pane lists them (#186)
-            0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { ui::nav_refresh(); 1 }
+            0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { ui::nav_refresh(); if showing_drives() { reload(h); } 1 }
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
             WM_WINDOWPOSCHANGING if desk() => { // the desktop never rises above other windows
                 let wp = &mut *(lp as *mut WINDOWPOS);
@@ -2366,7 +2428,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         return ST.with_borrow(|st| {
                             let len = st.rows.len();
                             let start = usize::try_from(f.iStart).unwrap_or(0);
-                            (0..len).map(|k| (start + k) % len).find(|&i| !st.rows[i].hdr && st.rows[i].name.to_lowercase().starts_with(&q)).map_or(-1, |i| i as isize)
+                            let drives = this_pc(&st.dir) && !ui::searching();
+                            (0..len).map(|k| (start + k) % len).find(|&i| {
+                                let row = &st.rows[i];
+                                !row.hdr && (row.name.to_lowercase().starts_with(&q)
+                                    || (drives && ui::drive_text(&row.name, 0).to_lowercase().starts_with(&q)))
+                            }).map_or(-1, |i| i as isize)
                         });
                     }
                     LVN_GETDISPINFOW => {
@@ -2375,16 +2442,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         ST.with(|c| {
                             let Ok(mut st) = c.try_borrow_mut() else { return };
                             let State { dir, rows, thumbs, .. } = &mut *st;
+                            let drives = this_pc(dir) && !ui::searching();
                             let Some(i) = usize::try_from(it.iItem).ok() else { return };
                             let Some(r) = rows.get_mut(i) else { return };
                             if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
-                                let s = if r.hdr { if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() } } else { match it.iSubItem { 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
+                                let s = if drives { ui::drive_text(&r.name, it.iSubItem) }
+                                    else if r.hdr { if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() } }
+                                    else { match it.iSubItem { 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
                                 let u: Vec<u16> = s.encode_utf16().take(it.cchTextMax as usize - 1).collect();
                                 ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, u.len());
                                 *it.pszText.add(u.len()) = 0;
                             }
                             if r.hdr { if it.mask & LVIF_IMAGE != 0 { it.iImage = I_IMAGENONE; } return; }
-                            if it.mask & LVIF_IMAGE != 0 && *thumbs {
+                            if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
                                     if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
@@ -2423,11 +2493,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         PostMessageW(h, WM_NAV, 4, 0);
                     }
                     NM_RCLICK if nm.hwndFrom == list => {
+                        if showing_drives() {
+                            let i = (*(lp as *const NMITEMACTIVATE)).iItem as isize;
+                            if let Some(drive) = drive_at(i) {
+                                let menu = CreatePopupMenu();
+                                menu::item(menu, 1, "\u{E838}", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开"), false);
+                                menu::item(menu, 2, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性"), false);
+                                match menu::track(h, menu) { 1 => load(h, drive), 2 => properties(&drive), _ => {} }
+                            } else { bg_menu(h); }
+                            return 1;
+                        }
                         let (_, dir, paths) = selected();
                         if !paths.is_empty() { item_menu(h, &dir, &paths); } else { bg_menu(h); }
                         return 1; // else WM_CONTEXTMENU opens a second menu (#262)
                     }
                     LVN_COLUMNCLICK => {
+                        if showing_drives() { return 0; } // volumes stay in drive-letter order
                         let c = (*(lp as *const NMLISTVIEW)).iSubItem as usize;
                         let asc = if SORT_COL.load(Relaxed) == c { !SORT_ASC.load(Relaxed) } else { true };
                         SORT_COL.store(c, Relaxed);
@@ -2467,12 +2548,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         if desk() && matches!(vk, 0x08 | 0x46 | 0x4D | 0x54 | 0x57 | 0x09 | 0x4C | 0x73) { return 0; } // browsing keys make no sense on the desktop
                         let (list, dir, paths) = selected();
                         match vk {
-                            0x08 => if let Some(p) = dir.parent() { load(h, p.to_path_buf()) },
+                            0x08 => if let Some(p) = up_target(&dir) { load(h, p) },
                             0x1B if jobs::busy() => { jobs::cancel(); return 0; } // Esc stops packing / unpacking
                             0x2E if !paths.is_empty() && !in_zip() => { let _ = sh::fileop(h, sh::Op::Delete, &paths, &dir); }
                             // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
                             0x20 if !desk() => if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); },
-                            0x71 if !in_zip() => {
+                            0x71 if !this_pc(&dir) && !in_zip() => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
                                 return 0; // a reload would close the box
@@ -2480,6 +2561,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x46 if ctrl => { search_focus(); return 0; } // Ctrl+F: address bar in search mode
                             0x73 | 0x4C if vk == 0x73 || ctrl => { // F4 / Ctrl+L: address bar
                                 let edit = ST.with_borrow(|st| st.edit);
+                                ShowWindow(edit, SW_SHOW);
                                 SetFocus(edit);
                                 put(edit, EM_SETSEL, 0, -1);
                                 return 0;
@@ -2496,15 +2578,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
                                 return 0;
                             }
-                            0x56 if ctrl => paste(h, &dir),
-                            0x4E if ctrl => {
+                            0x56 if ctrl && !this_pc(&dir) => paste(h, &dir),
+                            0x4E if ctrl && !this_pc(&dir) => {
                                 let made = new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹"), true);
                                 reload(h);
                                 rename_new(made);
                                 return 0;
                             }
                             0x48 if ctrl => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // Ctrl+H: hidden files
-                            0x74 => {} // F5: just the reload below
+                            0x74 => if showing_drives() { ui::nav_refresh(); }, // F5: reload below
                             0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
                             0x54 if ctrl => tab_new(),
                             0x57 if ctrl => { tab_close(h); return 0; }
@@ -2518,6 +2600,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         reload(h);
                     }
                     LVN_BEGINLABELEDITW => {
+                        if showing_drives() { return 1; }
                         let hdr = ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.hdr));
                         if hdr || ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN)) { return 1; } // a heading or the Recycle Bin cannot be renamed
                         let e = SendMessageW(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) as HWND;
@@ -2553,8 +2636,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 match wp {
                     1 => nav(h, true),
                     2 => nav(h, false),
+                    3 if showing_drives() => {
+                        let list = ST.with_borrow(|s| s.list);
+                        if let Some(drive) = drive_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)) { properties(&drive); }
+                    }
                     3 => { let (_, dir, sel) = selected(); properties(&sel.first().cloned().unwrap_or(dir)); }
-                    _ => if let Some(p) = cur_dir().parent() { load(h, p.to_path_buf()) },
+                    _ => if let Some(p) = up_target(&cur_dir()) { load(h, p) },
                 }
                 0
             }
@@ -2582,13 +2669,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if wp == 13 {
                     let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
                     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) as usize;
-                    let p = PathBuf::from(String::from_utf16_lossy(&buf[..n]).trim().trim_matches('"'));
                     let text = String::from_utf16_lossy(&buf[..n]);
-                    if let Some(q) = text.trim().strip_prefix('?') {
+                    let text = text.trim().trim_matches('"');
+                    if let Some(q) = text.strip_prefix('?') {
                         if !q.trim().is_empty() { search(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
-                    } else if p.is_dir() || zipx::split_zip(&p).is_some() { load(h, p); } // also a path inside a .zip
+                    } else if is_this_pc_address(text) || text.eq_ignore_ascii_case(pc_label()) {
+                        load(h, THIS_PC.into());
+                    } else {
+                        let p = PathBuf::from(text);
+                        if p.is_dir() || zipx::split_zip(&p).is_some() { load(h, p); } // also a path inside a .zip
+                    }
                 }
-                SetWindowTextW(edit, w(&cur_dir().to_string_lossy()).as_ptr()); // also undoes a bad path / Esc
+                SetWindowTextW(edit, w(&address_text(&cur_dir())).as_ptr()); // also undoes a bad path / Esc
                 SetFocus(list);
                 0
             }
@@ -2622,7 +2714,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
 }
 
-/// Control Panel, Recycle Bin, "This PC" arrive as shell addresses (`::{GUID}`, `shell:...`), not folders: not ours to show (#85, #80, #70).
+/// Named shell locations arrive as `::{GUID}` or `shell:...`, not file-system paths.
 fn namespace_target() -> Option<String> {
     env::args().skip(1).find_map(|a| {
         let t = a.trim_matches('"').rsplit(',').next().unwrap_or("").to_string(); // `/e,::{...}`
@@ -2638,7 +2730,7 @@ fn bin_wanted() -> bool {
 
 fn main() {
     let bin = bin_wanted();
-    if let Some(t) = namespace_target().filter(|_| !bin) {
+    if let Some(t) = namespace_target().filter(|t| !bin && !is_this_pc_address(t)) {
         // control.exe opens its own window; explorer.exe given a namespace address opens it directly (no folder verb involved)
         // Only the "open" verb of folders is ours: control.exe and explorer.exe <address> both come back here through it
         // (an endless control.exe <-> rust-explorer loop, flickering cursor). The "explore" verb still has Explorer's own

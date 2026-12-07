@@ -2888,6 +2888,9 @@ unsafe fn open(path: &[u16]) {
     // the bar never takes the foreground (WS_EX_NOACTIVATE), so what it starts (via explorer / runas) may not come to the
     // front either; it did get the click, which lets it hand that right on (#207)
     AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
+    if winrust_common::open_this_pc(&p) {
+        return;
+    }
     if p.to_lowercase().ends_with(".lnk") {
         bump(&p);
     }
