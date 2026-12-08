@@ -80,6 +80,8 @@ pub fn init_scale() {
     }
 }
 
+pub fn set_dpi(dpi: u32) { SCALE.set(dpi.max(96) as f32 / 96.0); }
+
 pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
 
 fn now() -> u64 { unsafe { GetTickCount64() } }
@@ -301,6 +303,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
+            let icon = super::icons::index(icon);
             if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
             if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
             let (f_name, f_det) = FONTS.get();

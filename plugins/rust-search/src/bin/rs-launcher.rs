@@ -2,8 +2,8 @@
 // Type to search, Up/Down (or mouse) to pick, Enter to open, Ctrl+Enter to show in Explorer, Esc to close.
 // `rs-launcher --autostart` registers it to start at logon.
 //
-// Everything is drawn by hand into one back buffer (GDI+ for the anti-aliased shapes, GDI for ClearType
-// text), so the window can animate: fade + slide on show, a selection highlight that glides between
+// Everything is drawn by hand into one back buffer (GDI+ for the anti-aliased shapes, GDI for text),
+// so the window can animate: fade + slide on show, a selection highlight that glides between
 // rows, and a height that eases as results come and go.
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -25,6 +25,13 @@ mod store_win;
 mod script_host;
 #[path = "../mods_rt.rs"]
 mod mods_rt;
+#[path = "../launcher_dpi.rs"]
+mod dpi;
+#[path = "../launcher_icons.rs"]
+mod icons;
+#[cfg(test)]
+#[path = "../launcher_dpi_tests.rs"]
+mod dpi_tests;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -48,7 +55,7 @@ use windows_sys::Win32::{
     UI::{
         Input::KeyboardAndMouse::*,
         Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW,
             ShellExecuteW,
         },
         WindowsAndMessaging::*,
@@ -101,6 +108,7 @@ const PAD: i32 = 8;
 const FOOT_H: i32 = 34;
 const MAX_ROWS: usize = 7;
 const RADIUS: i32 = 14;
+const ICON: i32 = 28;
 
 const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
@@ -115,6 +123,7 @@ const F_HINT: usize = 4;
 #[derive(Default)]
 struct St {
     scale: f32,
+    placing: bool, // the hidden window is being moved onto the opening monitor
     round_with_region: bool, // DWM could not round the corners (Windows 10): clip with a region instead
     fonts: [isize; 5],
     text: Vec<u16>,
@@ -133,7 +142,7 @@ struct St {
     caret: bool,
     all: bool, // Ctrl+A: the whole field is selected
     mouse: (i32, i32),
-    icons: HashMap<String, isize>,
+    icons: HashMap<i32, HashMap<String, isize>>, // physical size -> path -> owned HICON (0 = pending/unavailable)
     rename: Option<String>, // full path being renamed in the input box
     saved: Vec<u16>,        // the search text to restore when the rename ends
     busy: bool,             // a dialog is up: losing focus must not close the card
@@ -226,22 +235,34 @@ unsafe fn start_anim(h: HWND) {
     SetTimer(h, T_ANIM, 15, None);
 }
 
+unsafe fn place_on_monitor(h: HWND, mon: HMONITOR) -> (i32, i32) {
+    let work = dpi::work_area(mon);
+    let (cx, _) = dpi::center(work);
+    let y = work.top + (work.bottom - work.top) / 5;
+    if MonitorFromWindow(h, MONITOR_DEFAULTTONULL) != mon {
+        // GetDpiForWindow reports the monitor the HWND is actually on. Move the
+        // still-transparent window wholly inside that monitor before laying out the card.
+        st(|s| s.placing = true);
+        dpi::resize(h, cx, y, 1, 1);
+        st(|s| s.placing = false);
+    }
+    update_dpi(h, dpi::window_scale(h));
+    (cx - dpi::px(W, st(|s| s.scale)) / 2, y)
+}
+
 unsafe fn show(h: HWND, run: bool) {
     load_mods(h);
     if run {
         let p = run::programs(); // a few thousand names, ~10 ms: fresh on every open, so new installs show up
         st(|s| s.programs = p);
     }
-    let (x, y) = {
-        let mut pt: POINT = zeroed();
-        GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-        let w = st(|s| (W as f32 * s.scale) as i32);
-        (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
-    };
+    reveal_card(h, run, dpi::cursor_monitor());
+    winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
+}
+
+unsafe fn reveal_card(h: HWND, run: bool, mon: HMONITOR) {
+    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+    let (x, y) = place_on_monitor(h, mon);
     st(|s| {
         s.text.clear();
         s.all = false;
@@ -256,10 +277,8 @@ unsafe fn show(h: HWND, run: bool) {
         s.th = target_height(s);
         (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.last) = (s.th, 0.0, 1.0, 16.0 * s.scale, x, y, None);
     });
-    let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
-    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+    let (w, hgt, slide) = st(|s| (dpi::px(W, s.scale), s.height.round() as i32, s.slide as i32));
     SetWindowPos(h, HWND_TOPMOST, x, y + slide, w, hgt, SWP_SHOWWINDOW);
-    winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
     SetTimer(h, T_CARET, 530, None);
     start_anim(h);
 }
@@ -279,7 +298,7 @@ fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
 }
 
 unsafe fn step(h: HWND) {
-    let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
+    let (alpha, x, y, w, hgt, moving, gone) = st(|s| {
         let now = Instant::now();
         let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
         s.last = Some(now);
@@ -291,15 +310,12 @@ unsafe fn step(h: HWND) {
         ease(&mut s.slide, 0.0, k, 0.6, &mut moving);
         ease(&mut s.sel_f, want_row, ks, 0.01, &mut moving);
         let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
+        (s.alpha, s.x, s.y + s.slide as i32, dpi::px(W, s.scale), s.height.round() as i32, moving, gone)
     });
     SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
     // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
     SetWindowPos(h, null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
-    if region {
-        let r = (RADIUS as f32 * st(|s| s.scale)) as i32 * 2;
-        SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, hgt + 1, r, r), 1);
-    }
+    shape(h, w, hgt);
     InvalidateRect(h, null(), 0);
     if gone {
         ShowWindow(h, SW_HIDE);
@@ -307,6 +323,12 @@ unsafe fn step(h: HWND) {
         KillTimer(h, T_CARET);
     } else if !moving {
         KillTimer(h, T_ANIM);
+    }
+}
+
+unsafe fn shape(h: HWND, w: i32, hgt: i32) {
+    if let Some(r) = st(|s| s.round_with_region.then(|| dpi::px(RADIUS, s.scale) * 2)) {
+        SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, hgt + 1, r, r), 1);
     }
 }
 
@@ -756,11 +778,32 @@ unsafe fn text_changed(h: HWND) {
     InvalidateRect(h, null(), 0);
 }
 
-/// Fonts and frame of the current WinRust style: at start, and again when the topbar broadcasts a style change.
+/// Rebuild physical fonts and preserve the logical progress of an in-flight animation.
+unsafe fn update_dpi(h: HWND, scale: f32) {
+    let changed = st(|s| {
+        if s.scale == scale { return false; }
+        if s.scale > 0.0 {
+            let factor = scale / s.scale;
+            s.height *= factor;
+            s.slide *= factor;
+            if let Some(m) = &mut s.menu {
+                m.x = dpi::px(m.x, factor);
+                m.y = dpi::px(m.y, factor);
+            }
+        }
+        s.scale = scale;
+        s.th = target_height(s);
+        true
+    });
+    if changed { apply_style(h); }
+}
+
+/// Fonts and frame: refreshed for DPI changes and style broadcasts.
 unsafe fn apply_style(main: HWND) {
     let scale = st(|s| s.scale);
     let font = |px: i32, weight: i32, face: &str| {
-        CreateFontW(-((px as f32 * scale).round() as i32), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, CLEARTYPE_QUALITY as _, 0, wide(face).as_ptr()) as isize
+        // ClearType's colored subpixels should not be baked into a buffer that fades as a layer.
+        CreateFontW(-dpi::px(px, scale), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as _, 0, 0, ANTIALIASED_QUALITY as _, 0, wide(face).as_ptr()) as isize
     };
     let face = ui_face();
     let fonts = [font(22, 400, face), font(16, 600, face), font(13, 400, face), font(20, 400, winrust_common::style::icon_face()), font(12, 400, face)];
@@ -789,6 +832,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         return 0;
     }
     match m {
+        WM_DPICHANGED => {
+            update_dpi(h, dpi::scale((wp & 0xffff) as u32));
+            if !st(|s| s.placing) {
+                let r = *(lp as *const RECT);
+                st(|s| (s.x, s.y) = (r.left, r.top - s.slide as i32));
+                dpi::resize(h, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                shape(h, r.right - r.left, r.bottom - r.top);
+                if IsWindowVisible(h) != 0 { place_ime(h); }
+                InvalidateRect(h, null(), 0);
+            }
+            0
+        }
         WM_HOTKEY if wp >= MOD_KEY0 as usize => {
             if let Some(cmd) = st(|s| s.mod_keys.get(wp - MOD_KEY0 as usize).cloned()) {
                 run_mod_cmd(&cmd);
@@ -1014,13 +1069,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_ICONS => {
             let done = std::mem::take(&mut *ICONS_DONE.lock().unwrap());
-            st(|s| {
-                for (p, i) in done {
-                    if let Some(old) = s.icons.insert(p, i).filter(|o| *o != 0 && *o != i) {
-                        DestroyIcon(old as _);
-                    }
-                }
-            });
+            let retired: Vec<_> = st(|s| done.into_iter().filter_map(|(size, p, i)| s.icons.entry(size).or_default().insert(p, i).filter(|o| *o != 0 && *o != i)).collect());
+            for icon in retired { DestroyIcon(icon as _); }
             InvalidateRect(h, null(), 0);
             0
         }
@@ -1657,7 +1707,7 @@ unsafe fn icon_path(p: &str) -> String {
 // Icons load on a worker thread: SHGetFileInfoW can hang for minutes on a cloud-only file or an offline drive,
 // and on the window thread that froze the card for good (#134). Rows show without an icon until it arrives.
 const WM_ICONS: u32 = WM_APP + 9;
-static ICONS_DONE: std::sync::Mutex<Vec<(String, isize)>> = std::sync::Mutex::new(Vec::new());
+static ICONS_DONE: std::sync::Mutex<Vec<(i32, String, isize)>> = std::sync::Mutex::new(Vec::new());
 
 /// The input row draws its own caret, so the IME is told where it is: the composition text and the candidate list
 /// then open under the typed text instead of at the card's corner, hidden by it (#138).
@@ -1692,51 +1742,44 @@ unsafe fn place_ime(h: HWND) {
 }
 
 unsafe fn ensure_icons(h: HWND) {
-    st(|s| {
-        if s.icons.len() > 300 {
-            for (_, i) in s.icons.drain() {
-                if i != 0 {
-                    DestroyIcon(i as _);
-                }
-            }
-        }
+    let (size, need, retired) = st(|s| {
+        let retired = if s.icons.values().map(HashMap::len).sum::<usize>() > 300 { std::mem::take(&mut s.icons) } else { HashMap::new() };
+        let size = dpi::px(ICON, s.scale);
+        let cache = s.icons.entry(size).or_default();
+        // Mark pending paths before spawning; a stalled worker must not be queued again.
+        let need: Vec<String> = s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| !cache.contains_key(*p) && quick::split(p).is_none()).cloned().collect();
+        need.iter().for_each(|p| _ = cache.insert(p.clone(), 0));
+        (size, need, retired)
     });
-    // a pending path is cached as 0 at once, so it is asked for only once even if its worker never returns
-    let need: Vec<String> = st(|s| {
-        let need: Vec<String> = s.results.iter().skip(s.top).take(MAX_ROWS).filter(|p| !s.icons.contains_key(*p) && quick::split(p).is_none()).cloned().collect();
-        need.iter().for_each(|p| _ = s.icons.insert(p.clone(), 0));
-        need
-    });
+    for icon in retired.into_values().flat_map(HashMap::into_values).filter(|i| *i != 0) { DestroyIcon(icon as _); }
     if need.is_empty() {
         return;
     }
     let hw = h as isize;
     std::thread::spawn(move || unsafe {
-        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let initialized = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+        let list = icons::ShellIcons::for_size(size);
         for p in need {
-            let mut fi: SHFILEINFOW = zeroed();
             let path = wide(&icon_path(&p));
-            SHGetFileInfoW(path.as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
-            if fi.hIcon.is_null() {
-                // no icon of its own (unregistered type, vanished file): the generic one for that extension
-                SHGetFileInfoW(path.as_ptr(), 0x80, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
-            }
-            ICONS_DONE.lock().unwrap().push((p, fi.hIcon as isize));
+            let icon = icons::ShellIcons::file(list.as_ref(), &path);
+            ICONS_DONE.lock().unwrap().push((size, p, icon as isize));
             PostMessageW(hw as HWND, WM_ICONS, 0, 0); // each icon shows as soon as it is ready
         }
+        drop(list);
+        if initialized { CoUninitialize(); }
     });
 }
 
-unsafe fn paint(h: HWND) {
-    ensure_icons(h);
-    let v = st(|s| View {
+fn paint_view() -> View {
+    st(|s| View {
         scale: s.scale,
         fonts: s.fonts,
         text: s.text.clone(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
             let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
-            (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
+            let size = dpi::px(ICON, s.scale);
+            (a, b, s.icons.get(&size).and_then(|cache| cache.get(p)).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
         }).collect(),
         total: s.results.len(),
         sel_f: s.sel_f,
@@ -1750,7 +1793,12 @@ unsafe fn paint(h: HWND) {
         menu_pinned: s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
         purge: purge_view(s),
         run: s.run,
-    });
+    })
+}
+
+unsafe fn paint(h: HWND) {
+    ensure_icons(h);
+    let v = paint_view();
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
@@ -1863,7 +1911,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
 
     for (i, (name, sub, icon, glyph)) in v.rows.iter().enumerate() {
         let y0 = rows_top + (i as f32 * row_h) as i32;
-        let isz = p(28);
+        let isz = p(ICON);
         if !glyph.is_empty() {
             text(dc, v.fonts[F_ICON], c_accent(), RECT { left: p(PAD + 16), top: y0, right: p(PAD + 16) + isz, bottom: y0 + row_h as i32 }, glyph, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
         } else if *icon != 0 {
@@ -1941,6 +1989,24 @@ fn search_host_guard() {
     }
 }
 
+unsafe fn create_card() -> HWND {
+    let hi = GetModuleHandleW(null());
+    let cls = wide("rs_launcher");
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(wndproc),
+        hInstance: hi,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: cls.as_ptr(),
+        ..Default::default()
+    });
+    let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide("rs launcher").as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
+    if !h.is_null() {
+        update_dpi(h, dpi::window_scale(h));
+        apply_style(h);
+    }
+    h
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(mods_rt::check_cli(&std::env::args().nth(2).unwrap_or_default()));
@@ -1955,38 +2021,16 @@ fn main() {
         std::process::exit(if ok { 0 } else { 1 });
     }
     unsafe {
-        SetProcessDPIAware();
-        let dc = GetDC(null_mut());
-        let scale = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
-        ReleaseDC(null_mut(), dc);
-
         let (mut token, mut input): (usize, GdiplusStartupInput) = (0, zeroed());
         input.GdiplusVersion = 1;
         GdiplusStartup(&mut token, &input, null_mut());
 
-        let hi = GetModuleHandleW(null());
-        let cls = wide("rs_launcher");
-        RegisterClassW(&WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hi,
-            hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: cls.as_ptr(),
-        });
-        let main = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, cls.as_ptr(), wide("rs launcher").as_ptr(), WS_POPUP, 0, 0, 10, 10, null_mut(), null_mut(), hi, null());
+        let main = create_card();
         if main.is_null() {
             let msg = wide(&format!("cannot create window (error {})", GetLastError()));
             MessageBoxW(null_mut(), msg.as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
-
-        st(|s| s.scale = scale);
-        apply_style(main);
 
         if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);

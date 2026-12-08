@@ -174,10 +174,10 @@ fn tools_of(k: usize) -> Option<script::Ctx> {
 }
 
 fn hit_at(x: i32, y: i32) -> Option<Hit> {
-    let s = ss(|s| s.scale);
-    let (x, y) = ((x as f32 / s) as i32, (y as f32 / s) as i32);
-    let in_grid = y >= GRID_TOP && y < SH - FOOT_H;
-    hits().into_iter().rev().find(|((l, t, r, b), h)| x >= *l && x < *r && y >= *t && y < *b && (in_grid || !matches!(h, Hit::Card(_) | Hit::Button(_)))).map(|(_, h)| h)
+    let scale = ss(|s| s.scale);
+    let p = |v| dpi::px(v, scale);
+    let in_grid = y >= p(GRID_TOP) && y < p(SH - FOOT_H);
+    hits().into_iter().rev().find(|((l, t, r, b), h)| x >= p(*l) && x < p(*r) && y >= p(*t) && y < p(*b) && (in_grid || !matches!(h, Hit::Card(_) | Hit::Button(_)))).map(|(_, h)| h)
 }
 
 pub unsafe fn open(main: HWND) {
@@ -187,6 +187,20 @@ pub unsafe fn open(main: HWND) {
         winrust_common::fg::force(old);
         return load(old);
     }
+    let hw = create(main, dpi::cursor_monitor());
+    if !hw.is_null() {
+        ShowWindow(hw, SW_SHOW);
+        winrust_common::fg::force(hw);
+        load(hw);
+    }
+}
+
+unsafe fn size_on_monitor(mon: HMONITOR, scale: f32) -> (i32, i32) {
+    let wa = dpi::work_area(mon);
+    (dpi::px(SW, scale).min(wa.right - wa.left), dpi::px(SH, scale).min(wa.bottom - wa.top))
+}
+
+pub(super) unsafe fn create(main: HWND, mon: HMONITOR) -> HWND {
     static CLASS: std::sync::Once = std::sync::Once::new();
     let cls = wide("rs_store");
     CLASS.call_once(|| {
@@ -203,24 +217,18 @@ pub unsafe fn open(main: HWND) {
             lpszClassName: cls.as_ptr(),
         });
     });
-    let scale = st(|s| s.scale);
-    let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
-    let mut mi: MONITORINFO = zeroed();
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mut mi);
-    let wa = mi.rcWork;
-    let (w, h) = (((SW as f32 * scale) as i32).min(wa.right - wa.left), ((SH as f32 * scale) as i32).min(wa.bottom - wa.top));
+    let (cx, cy) = dpi::center(dpi::work_area(mon));
     let title = wide(t!("Магазин модов WinRust", "WinRust mod store", ja: "WinRust MOD ストア", pt: "Loja de mods da WinRust", zh: "WinRust 模组商店"));
-    let hw = CreateWindowExW(WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, wa.left + (wa.right - wa.left - w) / 2, wa.top + (wa.bottom - wa.top - h) / 2, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+    let hw = CreateWindowExW(WS_EX_APPWINDOW, cls.as_ptr(), title.as_ptr(), WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU, cx, cy, 1, 1, null_mut(), null_mut(), GetModuleHandleW(null()), null());
     if hw.is_null() {
-        return;
+        return hw;
     }
+    let scale = dpi::window_scale(hw);
+    let (w, h) = size_on_monitor(mon, scale);
     ss(|s| *s = Store { hwnd: hw as isize, main: main as isize, scale, ..Default::default() });
     restyle(hw);
-    ShowWindow(hw, SW_SHOW);
-    winrust_common::fg::force(hw);
-    load(hw);
+    dpi::resize(hw, cx - w / 2, cy - h / 2, w, h);
+    hw
 }
 
 /// Called after a mod was installed or removed: the cards show the new state.
@@ -267,10 +275,20 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
     let pos = || ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
     match m {
+        WM_DPICHANGED if ss(|s| s.hwnd) == h as isize => {
+            let scale = dpi::scale((wp & 0xffff) as u32);
+            ss(|s| { s.scale = scale; s.hover = None; });
+            restyle(h);
+            let r = *(lp as *const RECT);
+            let (w, hgt) = size_on_monitor(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), scale);
+            dpi::resize(h, r.left, r.top, w, hgt);
+            InvalidateRect(h, null(), 0);
+            0
+        }
         WM_NCHITTEST => {
             let mut p = POINT { x: pos().0, y: pos().1 };
             ScreenToClient(h, &mut p);
-            let top = (p.y as f32) < TITLE_H as f32 * ss(|s| s.scale);
+            let top = p.y < dpi::px(TITLE_H, ss(|s| s.scale));
             if top && !matches!(hit_at(p.x, p.y), Some(Hit::Close | Hit::Min)) { HTCAPTION as isize } else { HTCLIENT as isize }
         }
         WM_MOUSEMOVE => {
@@ -403,12 +421,12 @@ unsafe fn paint(h: HWND) {
     EndPaint(h, &ps);
 }
 
-unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
+pub(super) unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
     let (scale, fonts, hover, tab, filter, scroll, busy) = ss(|s| (s.scale, s.fonts.clone(), s.hover, s.tab, s.filter.clone(), s.scroll, s.busy.clone()));
     if fonts.len() < 7 {
         return;
     }
-    let p = |v: i32| (v as f32 * scale).round() as i32;
+    let p = |v| dpi::px(v, scale);
     let rect = |(l, t, r, b): (i32, i32, i32, i32)| RECT { left: p(l), top: p(t), right: p(r), bottom: p(b) };
     let (bg, txt, dim, acc, line) = (c_bg(), c_text(), c_dim(), c_accent(), c_border());
     let card_bg = mix(bg, line, 0.38);

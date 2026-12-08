@@ -8,7 +8,7 @@
 // Alt+Enter properties, F5 refresh, Ctrl+H hidden files, click a column header to sort, right click on empty space = folder menu,
 // middle click on a folder = open it in a new tab.
 // shortcuts: std::fs listing (not FindFirstFileEx large fetch), icons are extension-based (exe/lnk/ico/url/scr
-// per file) and synchronous (thumbnails: one background thread, 96px, no disk cache), internal copy/cut clipboard, silent rename errors,
+// per file) and synchronous (thumbnails: one background thread, no disk cache), internal copy/cut clipboard, silent rename errors,
 // search blocks the UI while it waits for the service (no async), the service pipe is admin-only so run as admin,
 // drops always land in the current folder (not on a folder row), tabs remember only the folder (no selection/scroll).
 // upgrade: each of those one at a time; then register as the folder-open handler.
@@ -30,6 +30,7 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
+mod icons; // window-sized raster sources for the desktop and file details icons
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 fn desk() -> bool { DESKTOP.load(Relaxed) }
@@ -149,10 +150,12 @@ fn desk_bottom() -> i32 {
     let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
     if bar_up && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
 }
-const THUMB: i32 = 96;
+const THUMB_DIP: i32 = 96;
 const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
-static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
-static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+static DIR_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static THUMB_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+struct ThumbRequest { era: u32, row: usize, px: i32, path: PathBuf }
+static TX: std::sync::OnceLock<std::sync::mpsc::Sender<ThumbRequest>> = std::sync::OnceLock::new();
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
@@ -195,9 +198,9 @@ impl Hist {
     fn forward(&mut self) -> Option<PathBuf> { if self.pos + 1 < self.v.len() { self.pos += 1; Some(self.v[self.pos].clone()) } else { None } }
 }
 
-struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, active: usize, hist: Hist }
+struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, thumb_px: i32, tabs: Vec<PathBuf>, active: usize, hist: Hist }
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, thumb_px: THUMB_DIP, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -649,38 +652,14 @@ fn set_desktop_spacing(list: HWND) -> bool {
     true
 }
 thread_local! {
-    static DESK_IL: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static DESK_FONT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static DESK_ICON_MAP: std::cell::RefCell<std::collections::HashMap<i32, i32>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-/// Resize an icon from the shell's system list into the desktop's chosen image list.
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn desktop_icon(system_index: i32) -> i32 {
-    if system_index < 0 { return I_IMAGENONE; }
-    if let Some(index) = DESK_ICON_MAP.with_borrow(|map| map.get(&system_index).copied()) { return index; }
-    let mut fi: SHFILEINFOW = std::mem::zeroed();
-    let source = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
-    let icon = ImageList_GetIcon(source as _, system_index, ILD_NORMAL as u32);
-    if icon.is_null() { return I_IMAGENONE; }
-    let px = ui::sc((32 * desktop_scale() as i32 + 50) / 100).max(1);
-    let resized = CopyImage(icon as _, IMAGE_ICON, px, px, 0) as HICON;
-    let index = ImageList_ReplaceIcon(DESK_IL.get() as _, -1, if resized.is_null() { icon } else { resized });
-    if !resized.is_null() { DestroyIcon(resized); }
-    DestroyIcon(icon);
-    if index >= 0 { DESK_ICON_MAP.with_borrow_mut(|map| { map.insert(system_index, index); }); }
-    index
 }
 /// Change desktop icons, labels, and grid spacing together. The regular file manager keeps its own scale.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn apply_icon_size(list: HWND) {
     let scale = desktop_scale() as i32;
     let px = ui::sc((32 * scale + 50) / 100).max(1);
-    let il = ImageList_Create(px, px, ILC_COLOR32 | ILC_MASK, 64, 64);
-    if il == 0 { return; }
-    let old = DESK_IL.replace(il as isize);
-    DESK_ICON_MAP.with_borrow_mut(|map| map.clear());
-    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, il as isize);
-    if old != 0 { ImageList_Destroy(old as _); }
+    icons::attach(list, LVSIL_NORMAL, px);
     set_desktop_spacing(list);
     let font = windows_sys::Win32::Graphics::Gdi::CreateFontW(-ui::sc((13 * scale + 50) / 100), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w(ui::ui_face()).as_ptr());
     put(list, WM_SETFONT, font as usize, 1);
@@ -995,7 +974,7 @@ fn load(h: HWND, dir: PathBuf) {
     ui::set_search(None); // a folder again: the pill shows its path
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
-    reset_thumbs();
+    reset_listing();
     if same && !desk() {
         let mut none: LVITEMW = unsafe { std::mem::zeroed() };
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
@@ -1053,7 +1032,7 @@ fn search(h: HWND, q: &str) {
     ui::set_search(Some(q.to_string()));
     unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
-    reset_thumbs();
+    reset_listing();
     put(list, LVM_DELETEALLITEMS, 0, 0);
     put(list, LVM_SETITEMCOUNT, n, 0);
 }
@@ -1090,11 +1069,37 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
     if out.is_empty() && !other.is_empty() { (other, cut, true) } else { (out, cut, false) }
 }
 
-/// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
+/// Rows can request thumbnails synchronously during relayout. Invalidate the results and
+/// their requested flags together, so the next paint can ask again.
 fn reset_thumbs() {
-    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let himl = ST.with_borrow(|st| st.himl);
+    THUMB_GEN.fetch_add(1, Relaxed);
+    let himl = ST.with_borrow_mut(|st| {
+        st.rows.iter_mut().for_each(|r| r.thumb = -2);
+        st.himl
+    });
     unsafe { ImageList_Remove(himl as _, -1) };
+}
+
+fn reset_listing() {
+    DIR_GEN.fetch_add(1, Relaxed);
+    reset_thumbs();
+}
+
+fn set_file_images(list: HWND, dpi: u32) {
+    let scale = |dip: i32| (dip * dpi.max(96) as i32 + 48) / 96;
+    icons::attach(list, LVSIL_SMALL, scale(16));
+    let px = scale(THUMB_DIP);
+    if ST.with_borrow(|st| st.himl != 0 && st.thumb_px == px) { return; }
+    let images = unsafe { ImageList_Create(px, px, ILC_COLOR32, 64, 64) };
+    if images == 0 { return; }
+    let old = ST.with_borrow_mut(|st| {
+        st.thumb_px = px;
+        std::mem::replace(&mut st.himl, images)
+    });
+    reset_thumbs();
+    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images);
+    put(list, LVM_SETICONSPACING, 0, (((px + scale(34)) as isize) << 16) | (px + scale(24)) as isize);
+    if old != 0 { unsafe { ImageList_Destroy(old) }; }
 }
 
 /// Bytes under `p`, not following junctions or symlinks (they point elsewhere, often back up the tree); stops when `stale`.
@@ -1115,9 +1120,9 @@ fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
 /// shortcut: walks with read_dir (no MFT, no cache); a drive root is skipped because that walk is the whole disk.
 fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
     if desk() || dir.parent().is_none() || names.is_empty() { return; }
-    let (era, hw) = (GEN.load(Relaxed), h as usize);
+    let (era, hw) = (DIR_GEN.load(Relaxed), h as usize);
     std::thread::spawn(move || {
-        let stale = || GEN.load(Relaxed) != era;
+        let stale = || DIR_GEN.load(Relaxed) != era;
         for name in names {
             let n = tree_size(&dir.join(&name), &stale);
             if stale() { return; }
@@ -1439,16 +1444,16 @@ mod sh {
         }
     }
 
-    /// Background thumbnail loader: GetImage for each (era, row, path) asked for, result posted to the main window.
-    pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf)> {
-        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf)>();
+    /// Request the current window's physical thumbnail size off the UI thread.
+    pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<super::ThumbRequest> {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            for (era, row, path) in rx {
-                if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+            for super::ThumbRequest { era, row, px, path } in rx {
+                if era != super::THUMB_GEN.load(super::Relaxed) { continue; }
                 let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&path).as_ptr()), None) else { continue };
-                let Ok(bmp) = f.GetImage(SIZE { cx: super::THUMB, cy: super::THUMB }, SIIGBF_BIGGERSIZEOK) else { continue };
-                let padded = pad(bmp.0);
+                let Ok(bmp) = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_RESIZETOFIT) else { continue };
+                let padded = pad(bmp.0, px);
                 windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
                 if padded.is_null() { continue; }
                 let b = Box::new((era, row, padded as isize));
@@ -1469,11 +1474,10 @@ mod sh {
         }
     }
 
-    /// Centers `src` (any size up to THUMB, 32-bit with alpha) on a transparent THUMB x THUMB bitmap: ImageList_Add needs exact sizes.
-    unsafe fn pad(src: *mut c_void) -> *mut c_void {
+    /// Centers an image on the transparent square required by ImageList_Add.
+    unsafe fn pad(src: *mut c_void, t: i32) -> *mut c_void {
         use windows_sys::Win32::Graphics::Gdi::*;
         unsafe {
-            let t = super::THUMB;
             let mut bm: BITMAP = std::mem::zeroed();
             GetObjectW(src as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
             let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -1902,15 +1906,51 @@ mod desk {
         (-vx + desk_sides().0, -vy + desk_top())
     }
 
+    // ListView positions use the bitmap's left edge; stored positions use the grid cell.
+    fn icon_origin(list: HWND) -> (i32, i32) {
+        let (x, y) = origin();
+        let cell = (put(list, LVM_GETITEMSPACING, 0, 0) & 0xFFFF) as i32;
+        let images = put(list, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0);
+        let (mut width, mut height) = (0, 0);
+        unsafe { ImageList_GetIconSize(images, &mut width, &mut height) };
+        (x + (cell - width).max(0) / 2, y)
+    }
+
+    #[test]
+    fn desktop_labels_stay_inside_the_first_cell() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES,
+            });
+            let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(),
+                WS_POPUP | LVS_ICON | LVS_SHAREIMAGELISTS, 0, 0, 640, 480, ptr::null_mut(),
+                ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+            assert!(!list.is_null());
+            icons::attach(list, LVSIL_NORMAL, 32);
+            put(list, LVM_SETICONSPACING, 0, (96 << 16) | 88);
+            let mut name = w("Desktop label");
+            let item = LVITEMW { mask: LVIF_TEXT | LVIF_IMAGE, pszText: name.as_mut_ptr(),
+                iImage: icons::index(0), ..Default::default() };
+            assert_eq!(put(list, LVM_INSERTITEMW, 0, &item as *const _ as isize), 0);
+            set_pos(list, 0, (0, 0));
+            assert_eq!(pos(list, 0), (0, 0));
+            let mut label = RECT { left: LVIR_LABEL as i32, ..Default::default() };
+            assert_ne!(put(list, LVM_GETITEMRECT, 0, &mut label as *mut _ as isize), 0);
+            let left = origin().0;
+            assert!(label.left >= left && label.right <= left + 88, "label spans {}..{}, cell is {left}..{}", label.left, label.right, left + 88);
+            DestroyWindow(list);
+        }
+    }
+
     fn pos(list: HWND, i: usize) -> (i32, i32) {
         let mut p = POINT { x: 0, y: 0 };
         put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize);
-        let o = origin();
+        let o = icon_origin(list);
         (p.x - o.0, p.y - o.1)
     }
 
     fn set_pos(list: HWND, i: usize, (x, y): (i32, i32)) {
-        let o = origin();
+        let o = icon_origin(list);
         let p = POINT { x: x + o.0, y: y + o.1 };
         put(list, LVM_SETITEMPOSITION32, i, &p as *const _ as isize);
     }
@@ -2250,9 +2290,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let view = if desk() { LVS_ICON } else { LVS_REPORT };
                 let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | view | if desk() { 0 } else { LVS_OWNERDATA } | LVS_EDITLABELS | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
                 put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
-                let mut fi: SHFILEINFOW = std::mem::zeroed();
-                let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
-                put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
                 if desk() {
                     apply_icon_size(list);
                     // transparent background (the desktop paints it) and shadowed labels, readable on light wallpapers too
@@ -2267,11 +2304,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     watch_desktop(h as isize);
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
                 } else {
-                    let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
-                    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
+                    set_file_images(list, windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h));
                     let _ = TX.set(sh::start_thumbs(h as isize));
-                    ST.with_borrow_mut(|st| st.himl = himl as isize);
                     // the same columns, in the same order, as Explorer's details view
                     col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称"), ui::sc(360), false);
                     col(list, 1, t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期"), ui::sc(160), false);
@@ -2301,6 +2335,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 } else {
                     shellwin::navigated(&cur_dir());
                     shellwin::register(h as isize);
+                }
+                0
+            }
+            WM_DPICHANGED if desk() => {
+                let list = ST.with_borrow(|st| st.list);
+                if !list.is_null() {
+                    ui::set_dpi((wp & 0xFFFF) as u32);
+                    apply_icon_size(list);
+                    place_desk_list(list);
+                    InvalidateRect(list, ptr::null(), 1);
+                }
+                0
+            }
+            WM_DPICHANGED => {
+                let list = ST.with_borrow(|s| s.list);
+                if !list.is_null() {
+                    set_file_images(list, (wp & 0xFFFF) as u32);
+                    InvalidateRect(list, ptr::null(), 0);
                 }
                 0
             }
@@ -2435,7 +2487,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         // a request that arrives while ST is borrowed is skipped; the list repaints later
                         ST.with(|c| {
                             let Ok(mut st) = c.try_borrow_mut() else { return };
-                            let State { dir, rows, thumbs, .. } = &mut *st;
+                            let State { dir, rows, thumbs, thumb_px, .. } = &mut *st;
                             let Some(i) = usize::try_from(it.iItem).ok() else { return };
                             let Some(r) = rows.get_mut(i) else { return };
                             if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
@@ -2448,12 +2500,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_IMAGE != 0 && *thumbs {
                                 if r.thumb == -2 {
                                     r.thumb = -1;
-                                    if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
+                                    if let Some(tx) = TX.get() {
+                                        let _ = tx.send(ThumbRequest { era: THUMB_GEN.load(Relaxed), row: i, px: *thumb_px, path: dir.join(&r.name) });
+                                    }
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
                                 if r.icon < 0 { r.icon = icon_of(&dir.join(&r.name), r.dir); }
-                                it.iImage = if desk() { desktop_icon(r.icon) } else { r.icon };
+                                it.iImage = icons::index(r.icon);
                             }
                         });
                     }
@@ -2497,7 +2551,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             st.rows.retain(|r| !r.hdr);
                             sort_rows(&mut st.rows, c, asc);
                             add_headers(&mut st.rows);
-                            st.rows.iter_mut().for_each(|r| r.thumb = -2); // rows moved: thumbnails are asked for again
                             st.rows.len()
                         });
                         reset_thumbs();
@@ -2622,7 +2675,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_DIRSIZE => {
                 let (era, name, n) = *Box::from_raw(wp as *mut (u32, String, u64));
-                if era == GEN.load(Relaxed) {
+                if era == DIR_GEN.load(Relaxed) {
                     let (list, row) = ST.with_borrow_mut(|st| (st.list, st.rows.iter_mut().position(|r| r.dir && r.name == name).inspect(|&i| st.rows[i].size = n)));
                     if let Some(i) = row { put(list, LVM_REDRAWITEMS, i, i as isize); }
                 }
@@ -2631,7 +2684,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_THUMB => {
                 let (era, row, bmp) = *Box::from_raw(wp as *mut (u32, usize, isize));
                 let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
-                if era == GEN.load(std::sync::atomic::Ordering::Relaxed) {
+                if era == THUMB_GEN.load(Relaxed) {
                     let idx = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
                     let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
                     if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
@@ -2725,7 +2778,6 @@ fn main() {
     if !bin && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
     unsafe {
-        SetProcessDPIAware(); // sharp text at any scaling; every size below goes through ui::sc
         ui::init_scale();
         ui::gdiplus_start();
         ui::dark_mode();
@@ -2804,22 +2856,34 @@ mod tests {
     }
 
     #[test]
-    fn desktop_icons_render_in_a_custom_size_list() {
+    fn dpi_changes_rebuild_file_image_lists() {
+        use super::*;
         unsafe {
-            let _ = super::InitCommonControlsEx(&super::INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<super::INITCOMMONCONTROLSEX>() as u32,
-                dwICC: super::ICC_LISTVIEW_CLASSES,
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES,
             });
-            let list = super::ImageList_Create(27, 27, super::ILC_COLOR32 | super::ILC_MASK, 1, 1);
-            assert_ne!(list, 0);
-            super::DESK_IL.set(list as isize);
-            let index = super::desktop_icon(0);
-            assert!(index >= 0);
-            let icon = super::ImageList_GetIcon(list, index, super::ILD_NORMAL as u32);
-            assert!(!icon.is_null());
-            super::DestroyIcon(icon);
-            super::ImageList_Destroy(list);
-            super::DESK_IL.set(0);
+            let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(),
+                WS_POPUP | LVS_REPORT | LVS_SHAREIMAGELISTS, 0, 0, 640, 480, ptr::null_mut(),
+                ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null());
+            assert!(!list.is_null());
+            ST.with_borrow_mut(|st| st.list = list);
+            let image_width = |slot| {
+                let images = put(list, LVM_GETIMAGELIST, slot as usize, 0);
+                let (mut width, mut height) = (0, 0);
+                assert_ne!(ImageList_GetIconSize(images, &mut width, &mut height), 0);
+                assert_eq!(width, height);
+                width
+            };
+            for (dpi, icon, thumb) in [(96, 16, 96), (144, 24, 144), (96, 16, 96)] {
+                // The message carries the destination DPI; no physical display change is needed.
+                assert_eq!(proc(ptr::null_mut(), WM_DPICHANGED, dpi, 0), 0);
+                assert_eq!(image_width(LVSIL_SMALL), icon);
+                assert_eq!(image_width(LVSIL_NORMAL), thumb);
+                assert_eq!(ST.with_borrow(|st| st.thumb_px), thumb);
+            }
+            DestroyWindow(list);
+            let image_list = ST.with_borrow(|st| st.himl);
+            ImageList_Destroy(image_list);
         }
     }
 

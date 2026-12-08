@@ -23,6 +23,10 @@ mod clip;
 mod widgets; // the mods' widgets on the bar
 mod hist;
 mod fly;
+mod bar_text;
+mod icon_art;
+#[cfg(test)]
+mod switcher_dpi_tests;
 mod quick;
 mod tray;
 mod status;
@@ -62,7 +66,7 @@ use windows_sys::Win32::{
         SystemInformation::{GetLocalTime, GetTickCount64},
         Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess},
     },
-    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI}, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 /// A corner radius in logical px, 0 in the square styles.
@@ -168,6 +172,7 @@ const TOAST: u32 = WM_APP + 20; // posted by notif::poll: new notifications wait
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
 const TILE_WINDOWS: u32 = WM_APP + 19; // posted by the keyboard hook: Ctrl+Alt+T
 const VOLKEY: u32 = WM_APP + 14; // posted by the keyboard hook: a volume key (wp 0 up, 1 down, 2 mute)
+const DPI_LAYOUT: u32 = WM_APP + 23;
 const WIN_V: u32 = WM_APP + 18; // posted by the keyboard hook: Win+V with no explorer (our clipboard history, #171)
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
@@ -297,7 +302,8 @@ thread_local! {
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
     static BAR_T: Cell<u64> = const { Cell::new(0) };
     static DESK_T: Cell<u64> = const { Cell::new(0) }; // last moment the bar had a reason to stay on the desktop
-    static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static SCALE: Cell<f32> = const { Cell::new(1.0) }; // primary taskbar; secondary windows can have their own scale
+    static WINDOW_SCALE: Cell<Option<f32>> = const { Cell::new(None) };
     static FS_WND: Cell<isize> = const { Cell::new(0) }; // the window last seen fullscreen (fullscreen_now)
     static FS_OFF: Cell<u64> = const { Cell::new(0) }; // when a fullscreen window was last missing, ms (0 = it is there)
     static OLD_STATE: Cell<usize> = const { Cell::new(ABS_ALWAYSONTOP as usize) };
@@ -320,7 +326,36 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 fn sc(v: i32) -> i32 {
-    (v as f32 * SCALE.get()) as i32
+    (v as f32 * scale()) as i32
+}
+
+fn scale() -> f32 {
+    WINDOW_SCALE.get().unwrap_or_else(|| SCALE.get())
+}
+
+fn with_window_scale<T>(scale: Option<f32>, f: impl FnOnce() -> T) -> T {
+    let previous = WINDOW_SCALE.replace(scale);
+    let result = f();
+    WINDOW_SCALE.set(previous);
+    result
+}
+
+fn dpi_scale(dpi: u32) -> f32 { dpi.max(96) as f32 / 96.0 }
+
+unsafe fn window_scale(hwnd: HWND) -> f32 {
+    dpi_scale(GetDpiForWindow(hwnd))
+}
+
+/// The destination screen can differ from a hidden popup's current screen. Use its effective DPI
+/// for sizing before showing the window, rather than applying a second resize after the first paint.
+unsafe fn monitor_scale(monitor: HMONITOR) -> f32 {
+    let (mut x, mut y) = (0, 0);
+    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 { dpi_scale(x) }
+    else { dpi_scale(GetDpiForSystem()) }
+}
+
+unsafe fn primary_scale() -> f32 {
+    monitor_scale(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY))
 }
 /// Taskbar symbols use the chosen size; slots and hit targets stay unchanged.
 fn icon_sc(v: i32) -> i32 {
@@ -447,7 +482,7 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                     if !ti.icon.is_null() {
                         // 16 logical px, the small-icon size apps make theirs for: any other size gets resampled and blurs
-                        DrawIconEx(dc, x + sc(19) - sc(16) / 2, y + sc(18) - sc(16) / 2, ti.icon, sc(16), sc(16), 0, null_mut(), DI_NORMAL);
+                        icon_art::draw(dc, x + sc(19) - sc(16) / 2, y + sc(18) - sc(16) / 2, ti.icon, sc(16));
                     }
                 }
             });
@@ -633,6 +668,7 @@ const SW_CLIP_TIMER: usize = 9;
 
 thread_local! {
     static SW_MON: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // the monitor it is shown on
+    static SW_SCALE: Cell<f32> = const { Cell::new(1.0) };
     static SW_CARDS: RefCell<(Vec<RECT>, Vec<isize>)> = const { RefCell::new((Vec::new(), Vec::new())) }; // card rects, DWM previews
     // where the pointer was when the switcher opened: a window appearing under a still pointer gets a WM_MOUSEMOVE,
     // which must not pick the card under it (#183, #116); None once the pointer really moved
@@ -708,8 +744,14 @@ unsafe fn alt_tab(back: bool) {
 /// Sizes the switcher for its windows (centered on its monitor) and puts the live previews on the cards.
 unsafe fn sw_layout(sw: HWND) {
     let mon = SW_MON.get();
+    let scale = monitor_scale(MonitorFromRect(&mon, MONITOR_DEFAULTTONEAREST));
+    SW_SCALE.set(scale);
+    with_window_scale(Some(scale), || sw_layout_at_scale(sw, mon));
+}
+
+unsafe fn sw_layout_at_scale(sw: HWND, mon: RECT) {
     let (scr, sch) = (mon.right - mon.left, mon.bottom - mon.top);
-    let pad = sc(thumbs::GAP) + sc(4);
+    let pad = sc(thumbs::GAP + 4);
     let wins = SW.with_borrow(|(v, _)| v.clone());
     let k = if opt(Opt::BigAltTab) != 0 { 5 } else { 3 }; // halves: bigger than the hover previews (#190)
     let (mut rects, tw, th) = thumbs::grid(wins.len(), scr * 9 / 10 - 2 * pad, sch * 8 / 10 - 2 * pad, sc(thumbs::CARD_W * k / 2), sc(thumbs::CARD_H * k / 2), sc(thumbs::GAP));
@@ -776,6 +818,28 @@ unsafe fn alt_done(cancel: bool) {
 }
 
 unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_DPICHANGED => {
+            if dpi_scale(wp as u16 as u32) != SW_SCALE.get() {
+                PostMessageW(hwnd, DPI_LAYOUT, 0, 0);
+            }
+            0
+        }
+        DPI_LAYOUT if IsWindowVisible(hwnd) != 0 => {
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+                SW_MON.set(mi.rcMonitor);
+                sw_layout(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        _ => with_window_scale(Some(SW_SCALE.get()), || sw_message(hwnd, msg, wp, lp)),
+    }
+}
+
+unsafe fn sw_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     let at = || SW_CARDS.with_borrow(|(r, _)| thumbs::card_at(r, x, y));
     match msg {
@@ -891,6 +955,13 @@ unsafe fn hide_taskbar_if_shown() {
 
 /// Reserves a strip on the bar's screen edge so maximized windows stay clear of it.
 unsafe fn place(hwnd: HWND) {
+    if SCALE.replace(primary_scale()) != SCALE.get() {
+        // The next popup layout uses the new pixel size; do not keep showing cached old-size surfaces.
+        fly::close_now();
+        thumbs::hide_preview();
+        hide_tip(hwnd);
+        ShowWindow(TRAYFLY.get(), SW_HIDE);
+    }
     apply_opacity(hwnd);
     let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     let mut ab: APPBARDATA = zeroed();
@@ -1222,16 +1293,17 @@ unsafe fn reload_icons() {
     PINS.with_borrow_mut(|pins| {
         for pin in pins.iter_mut() {
             let icon = lnk_icon(&pin.lnk, &pin.target);
-            if !pin.icon.is_null() { DestroyIcon(pin.icon); }
+            if !pin.icon.is_null() { icon_art::destroy(pin.icon); }
             pin.icon = icon;
         }
     });
     EXE_ICONS.with_borrow_mut(|icons| {
         for icon in icons.values() {
-            if !icon.is_null() { DestroyIcon(*icon); }
+            if !icon.is_null() { icon_art::destroy(*icon); }
         }
         icons.clear();
     });
+    META.with_borrow_mut(|m| m.clear()); // do not retain handles freed above
     refresh_buttons();
 }
 
@@ -1639,7 +1711,10 @@ unsafe fn win_meta(w: HWND) -> (String, HICON) {
         if m.len() > 512 {
             m.clear(); // closed windows never leave on their own
         }
-        m.insert(w as usize, (pid, now, v.0.clone(), v.1));
+        if let Some(old) = m.insert(w as usize, (pid, now, v.0.clone(), v.1)) {
+            // A window can replace its icon or Windows can reuse the handle.
+            if old.3 != v.1 || old.0 != pid { icon_art::forget(old.3); }
+        }
     });
     v
 }
@@ -1696,7 +1771,7 @@ fn refresh_status() {
             t.retain(|x| {
                 let alive = IsWindow(x.hwnd) != 0;
                 if !alive {
-                    DestroyIcon(x.icon);
+                    icon_art::destroy(x.icon);
                 }
                 alive
             })
@@ -1746,13 +1821,13 @@ unsafe fn power_click(key: i32) {
 
 /// Right click on Restart (#270): Windows' own startup options hold Safe Mode (three kinds) and "disable driver signature
 /// enforcement" for one boot, so nothing in the boot configuration has to be changed and put back.
-pub(crate) unsafe fn restart_menu(x: i32) {
+pub(crate) unsafe fn restart_menu(x: i32, bar: Option<RECT>) {
     let items = vec![
         fly::MItem::new(t!("Особые варианты загрузки", "Advanced startup", ja: "起動オプション", pt: "Inicialização avançada", zh: "高级启动")),
         fly::MItem::new(t!("Настройки UEFI (BIOS)", "UEFI (BIOS) settings", ja: "UEFI (BIOS) 設定", pt: "Configurações UEFI (BIOS)", zh: "UEFI (BIOS) 设置")),
     ];
     let sub = t!("Безопасный режим, отключение проверки драйверов", "Safe Mode, driver signature off", ja: "セーフ モード、ドライバー署名の無効化", pt: "Modo de segurança, assinatura de drivers", zh: "安全模式、禁用驱动签名");
-    fly::menu(x, Some((null_mut(), "\u{E777}", t!("Перезагрузить в…", "Restart to…", ja: "再起動先…", pt: "Reiniciar em…", zh: "重启到…").to_string(), sub.to_string())), items, |i| {
+    fly::menu_at(x, bar, Some((null_mut(), "\u{E777}", t!("Перезагрузить в…", "Restart to…", ja: "再起動先…", pt: "Reiniciar em…", zh: "重启到…").to_string(), sub.to_string())), items, |i| {
         let args: &[&str] = if i == 0 { &["/r", "/o", "/t", "0"] } else { &["/r", "/fw", "/t", "0"] };
         let ok = Command::new("shutdown.exe").args(args).creation_flags(NO_WINDOW).status().is_ok_and(|s| s.success());
         if !ok {
@@ -1793,7 +1868,7 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     for (i, &k) in power_keys().iter().enumerate() {
         let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
         glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
+        bar_label(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", _ => "\u{E765}" }, rc, pal().text, DT_CENTER);
     }
 }
 
@@ -1838,19 +1913,19 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
         if slots > 1 {
             let rc = cell(at, slots * (l.bw + l.gap) - l.gap);
             glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.7), pal().hover, sc(16));
-            text(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, pal().dim, DT_CENTER);
+            bar_label(dc, glyph, RECT { right: rc.left + sc(36), ..rc }, pal().dim, DT_CENTER);
             SelectObject(dc, bar_fonts()[0]);
             let at = RECT { left: rc.left + sc(38), right: rc.right - sc(8), ..rc };
             match fly::typed().filter(|q| !q.is_empty()) {
-                Some(q) => text(dc, &pill_text(&q), at, pal().text, DT_LEFT),
-                None => text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), at, pal().dim, DT_LEFT),
+                Some(q) => bar_label(dc, &pill_text(&q), at, pal().text, DT_LEFT),
+                None => bar_label(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), at, pal().dim, DT_LEFT),
             }
             SelectObject(dc, f_glyph);
             continue;
         }
         let rc = cell(at, len);
         glow(dc, k, hot == k, rc, pal().bg, pal().hover, sc(8));
-        text(dc, glyph, rc, if hot == k { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+        bar_label(dc, glyph, rc, if hot == k { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
     }
 }
 
@@ -2431,6 +2506,15 @@ unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     DrawTextW(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
+unsafe fn bar_label(dc: HDC, s: &str, r: RECT, c: u32, flags: u32) {
+    if i18n::style::bar_opacity() < 100
+        && bar_text::draw(dc, &wide(s), r, c, flags)
+    {
+        return;
+    }
+    text(dc, s, r, c, flags);
+}
+
 unsafe fn icon_of(h: HWND) -> HICON {
     for which in [1usize, 2] {
         // ICON_BIG, ICON_SMALL2
@@ -2492,7 +2576,12 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
-        0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
+        0x8001 => {                 // destroyed: forget any cached variant of the window's icon
+            if let Some(meta) = META.with_borrow_mut(|m| m.remove(&(w as usize))) {
+                icon_art::forget(meta.3);
+            }
+            known()
+        }
         0x800C => !known() && top(), // title set: a window with no title had no button yet
         _ => top() || known(),       // created, shown, hidden, cloaked, uncloaked, minimized, restored
     };
@@ -2571,7 +2660,11 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
-                DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                if isz == icon_px().min(l.bw - sc(6)) {
+                    icon_art::draw(dc, cx - isz / 2, mid - isz / 2, ic, isz);
+                } else {
+                    DrawIconEx(dc, cx - isz / 2, mid - isz / 2, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                }
             }
             if !b.wins.is_empty() {
                 // the running-app pill stands on the edge facing the screen's border
@@ -2598,7 +2691,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(y, sc(24)), pal().bg, pal().hover, sc(8));
             if !ti.icon.is_null() {
                 let size = icon_sc(16);
-                DrawIconEx(dc, cx - size / 2, y + (sc(24) - size) / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                icon_art::draw(dc, cx - size / 2, y + (sc(24) - size) / 2, ti.icon, size);
             }
         }
     });
@@ -2610,14 +2703,15 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     if tg > 0.01 || pg > 0.0 {
         fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
     }
-    text(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
+    SelectObject(dc, f_txt);
+    bar_label(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
     let y0 = l.sys.0 + sc(SYS_LANG);
     net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let y1 = y0 + sc(SYS_WIFI);
-    text(dc, vg, cell(y1, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    bar_label(dc, vg, cell(y1, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let col = if ac { GOOD } else if pct <= 15 { BAD } else { pal().text };
@@ -2629,7 +2723,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         fill(dc, RECT { left: bx + sc(2), top: by + sc(2), right: bx + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: bx + bw + sc(1), top: by + sc(3), right: bx + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1));
         SelectObject(dc, f_small);
-        text(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
+        bar_label(dc, &format!("{pct}%"), cell(y1 + sc(SYS_VOL + SYS_BAT_W + 8), sc(18)), pal().text, DT_CENTER);
     }
 
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
@@ -2637,14 +2731,14 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let (tm, dt) = clock_texts();
     let mid = (cb.top + cb.bottom) / 2;
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+    bar_label(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    bar_label(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 }
 
 thread_local! {
     static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
-    static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+    static FONTS: RefCell<(u64, HashMap<u32, [HFONT; 4]>)> = RefCell::new((0, HashMap::new()));
 }
 
 fn key_of(v: impl std::hash::Hash) -> u64 {
@@ -2658,7 +2752,7 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], scale().to_bits()));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -2697,28 +2791,33 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     dc
 }
 
-fn bar_fonts_key(scale: f32, ui: &str, icon: &str, icon_size: u8) -> u64 {
-    key_of((scale.to_bits(), ui, icon, icon_size))
+fn bar_fonts_key(ui: &str, icon: &str, icon_size: u8) -> u64 {
+    key_of((ui, icon, icon_size))
 }
 
-/// The bar's four fonts, made again only when the scale, icon size or style's faces change.
+/// Cache one set per monitor scale so repainting two bars at different DPIs does not recreate fonts.
 unsafe fn bar_fonts() -> [HFONT; 4] {
     let icon_size = i18n::style::icon_size();
     let pct = match opt(Opt::FontPct) { 0 => 100, p => p as i32 }; // text only (#240)
-    let key = bar_fonts_key(SCALE.get(), ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64;
-    let (fonts, k) = FONTS.get();
-    if k == key {
-        return fonts;
-    }
-    fonts.iter().filter(|f| !f.is_null()).for_each(|&f| {
-        DeleteObject(f);
-    });
-    let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let icon_px = (16.0 * icon_size as f32 / 100.0).round() as i32;
-    let fonts = [font(&face, 13 * pct / 100, 400), font(&face, 12 * pct / 100, 400), font(&gface, icon_px, 400), font(&face, 13 * pct / 100, 600)];
-    FONTS.set((fonts, key));
-    fonts
+    let quality = if i18n::style::bar_opacity() < 100 { 4 } else { 5 };
+    let key = bar_fonts_key(ui_face(), winrust_common::style::icon_face(), icon_size) ^ pct as u64 ^ (u64::from(quality) << 48);
+    let scale = scale();
+    FONTS.with_borrow_mut(|(active_key, sizes)| {
+        if *active_key != key {
+            bar_text::clear_fonts();
+            for f in sizes.drain().flat_map(|(_, fonts)| fonts).filter(|f| !f.is_null()) { DeleteObject(f); }
+            *active_key = key;
+        }
+        *sizes.entry(scale.to_bits()).or_insert_with(|| {
+            let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
+            let font = |f: &[u16], logical: u8, percent: i32, wt: i32| {
+                let px = (f32::from(logical) * percent as f32 * scale / 100.0).round() as i32;
+                CreateFontW(-px.max(1), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, quality, 0, f.as_ptr())
+            };
+            [font(&face, 13, pct, 400), font(&face, 12, pct, 400),
+                font(&gface, 16, i32::from(icon_size), 400), font(&face, 13, pct, 600)]
+        })
+    })
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -2786,7 +2885,11 @@ unsafe fn paint(hwnd: HWND) {
             // squeezes on click, grows in when new, lifts a pixel on hover
             let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                if isz == icon_px().min(l.bw - sc(6)) {
+                    icon_art::draw(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz);
+                } else {
+                    DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                }
             }
             if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
@@ -2821,7 +2924,7 @@ unsafe fn paint(hwnd: HWND) {
             glow(dc, TAPP + i as i32, hot == TAPP + i as i32, cell(x, sc(24)), pal().bg, pal().hover, sc(8));
             if !ti.icon.is_null() {
                 let size = icon_sc(16);
-                DrawIconEx(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size, size, 0, null_mut(), DI_NORMAL);
+                icon_art::draw(dc, x + (sc(24) - size) / 2, mid - size / 2, ti.icon, size);
             }
         }
     });
@@ -2837,13 +2940,14 @@ unsafe fn paint(hwnd: HWND) {
         fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
     }
     let x = tb.left + sc(SYS_LANG);
-    text(dc, &lang_name(), cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER);
+    SelectObject(dc, f_txt);
+    bar_label(dc, &lang_name(), cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER);
     net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
     let xv = x + sc(SYS_WIFI);
-    text(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
+    bar_label(dc, vg, cell(xv, sc(SYS_VOL)), if muted { BAD } else { pal().text }, DT_CENTER);
     let (pct, ac) = BAT.get();
     if pct >= 0 {
         let x = xv + sc(SYS_VOL);
@@ -2856,7 +2960,7 @@ unsafe fn paint(hwnd: HWND) {
         fill(dc, RECT { left: x + sc(2), top: by + sc(2), right: x + sc(2) + fw, bottom: by + bh - sc(2) }, col, sc(2));
         fill(dc, RECT { left: x + bw + sc(1), top: by + sc(3), right: x + bw + sc(3), bottom: by + bh - sc(3) }, col, sc(1)); // terminal nub
         SelectObject(dc, f_txt);
-        text(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
+        bar_label(dc, &format!("{pct}%"), cell(x + bw + sc(8), sc(SYS_BAT_PCT)), pal().text, DT_LEFT);
     }
 
     // time (semibold) over the date (dimmed); the cell is as wide as the wider line, so both get the same air
@@ -2864,9 +2968,9 @@ unsafe fn paint(hwnd: HWND) {
     glow(dc, CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal), cb, pal().bg, pal().hover, sc(8));
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
+    bar_label(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    bar_label(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
     BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
@@ -3214,7 +3318,7 @@ unsafe fn unpin(i: usize) {
         let _ = std::fs::write(unpinned_file(), t);
     }
     let _ = std::fs::remove_file(String::from_utf16_lossy(&p.lnk[..n]));
-    DestroyIcon(p.icon);
+    icon_art::destroy(p.icon);
 }
 
 /// Arguments of a shortcut ("" if none).
@@ -3643,7 +3747,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         SHOWDESK if left => winrust_common::desktop::toggle(),
         POW_R | POW_S if left => power_click(h),
-        POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
+        POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R), None),
         KEYB if left => fly::touch_keyboard(),
         GEAR => bar_settings(),
         TAPP..=-900 => {
@@ -3756,6 +3860,11 @@ unsafe fn appbar_new(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Win32 can synchronously call the bar from a secondary window's message handler.
+    with_window_scale(None, || bar_message(hwnd, msg, wp, lp))
+}
+
+unsafe fn bar_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
             min_rect(lp as *mut ShellHookInfo, hwnd); // HSHELL_GETMINRECT
@@ -3961,7 +4070,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => place(hwnd),
+        WM_DPICHANGED => { PostMessageW(hwnd, DPI_LAYOUT, 0, 0); }
+        WM_DISPLAYCHANGE | DPI_LAYOUT => place(hwnd),
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
@@ -3994,7 +4104,6 @@ fn main() {
             return;
         }
         if std::env::args().any(|a| a == "--shot") {
-            SetProcessDPIAware();
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
@@ -4003,7 +4112,7 @@ fn main() {
         }
         // `topbar --preview quick|wifi`: one flyout on its own (no bar, no hooks), to look at a style change; the process is closed by hand
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
-            SetProcessDPIAware();
+            SCALE.set(primary_scale());
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
@@ -4036,10 +4145,7 @@ fn main() {
         GdiplusStartup(&mut gtok, &gin, null_mut()); // anti-aliased shapes; fill() falls back to GDI if this failed
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
-        SetProcessDPIAware();
-        let dc = GetDC(null_mut());
-        SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
-        ReleaseDC(null_mut(), dc);
+        SCALE.set(primary_scale());
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
         load_pins();
         fly::init(GetModuleHandleW(null()));
@@ -4301,8 +4407,8 @@ mod tests {
 
     #[test]
     fn bar_fonts_key_changes_with_icon_size() {
-        let a = super::bar_fonts_key(1.0, "Segoe UI Variable", "Segoe Fluent Icons", 60);
-        let b = super::bar_fonts_key(1.0, "Segoe UI Variable", "Segoe Fluent Icons", 100);
+        let a = super::bar_fonts_key("Segoe UI Variable", "Segoe Fluent Icons", 60);
+        let b = super::bar_fonts_key("Segoe UI Variable", "Segoe Fluent Icons", 100);
         assert_ne!(a, b);
     }
 

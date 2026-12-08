@@ -116,6 +116,7 @@ fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 }
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
     static FH: Cell<HWND> = const { Cell::new(null_mut()) };
+    static BAR_ANCHOR: Cell<Option<RECT>> = const { Cell::new(None) }; // secondary bar that opened this panel
     static DEACT: Cell<(Option<Kind>, u64)> = const { Cell::new((None, 0)) }; // panel closed by losing focus, and when
     static CAL: Cell<(i32, i32)> = const { Cell::new((2026, 1)) };
     static NETS: RefCell<Vec<Net>> = const { RefCell::new(Vec::new()) };
@@ -1026,6 +1027,10 @@ const MHEAD_H: i32 = 58;
 /// Menu flyout above the bar, centered on screen x `cx`. `pick` gets the index of the chosen item (not called on cancel).
 /// A right click while a menu is open replaces it.
 pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items: Vec<MItem>, pick: impl FnOnce(usize) + 'static) {
+    menu_at(cx, None, head, items, pick);
+}
+
+pub(super) fn menu_at(cx: i32, bar: Option<RECT>, head: Option<(HICON, &'static str, String, String)>, items: Vec<MItem>, pick: impl FnOnce(usize) + 'static) {
     if is_open(Kind::Menu) {
         close_now();
     }
@@ -1034,7 +1039,7 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     MPICK.set(Some(Box::new(pick)));
     MKEYS.set((String::new(), &[]));
     MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
-    toggle(Kind::Menu);
+    toggle_at(Kind::Menu, bar);
 }
 
 /// Letters that pick an item of the menu just opened, by its index ("" = none, two letters = typed one after the other).
@@ -1107,6 +1112,7 @@ pub fn context_menu(x: i32) {
 pub fn close() {
     let h = FH.replace(null_mut());
     FLY.set(None);
+    BAR_ANCHOR.set(None);
     if h.is_null() {
         return;
     }
@@ -1162,11 +1168,16 @@ unsafe fn anim_step(hw: HWND) {
 /// toggle() for a click on the panel's own bar button. The click can deactivate the panel first (closing it), and a
 /// plain toggle then opened it again with its animation (#140): a panel of this kind closed that way just now stays closed.
 pub fn toggle_click(k: Kind) {
+    click_at(k, None);
+}
+
+/// A secondary bar supplies its physical rectangle and uses its own DPI before the first paint.
+pub(super) fn click_at(k: Kind, bar: Option<RECT>) {
     let (dk, t) = DEACT.replace((None, 0));
     if dk == Some(k) && unsafe { now_ms() }.saturating_sub(t) < 400 {
         return;
     }
-    toggle(k);
+    toggle_at(k, bar);
 }
 
 /// What is typed into Start's search while it is open: the bar's search pill shows it (#228).
@@ -1186,19 +1197,15 @@ unsafe fn repaint_bar() {
     InvalidateRect(crate::BAR.load(Relaxed) as HWND, null(), 0);
 }
 
-/// Moves the just opened panel next to another monitor's bar (`bar`, screen coordinates).
-pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
-    if !is_open(k) {
-        return;
-    }
-    let (w, h) = (sc(size(k).0), sc(size(k).1));
-    let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
-    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
-    FIN.set((x, y));
-    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+pub fn toggle(k: Kind) {
+    toggle_at(k, None);
 }
 
-pub fn toggle(k: Kind) {
+fn anchored_y(bar: RECT, h: i32, top: bool) -> i32 {
+    if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h }
+}
+
+fn toggle_at(k: Kind, bar: Option<RECT>) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
@@ -1241,7 +1248,9 @@ pub fn toggle(k: Kind) {
         }
         let (w, h) = (sc(size(k).0), sc(size(k).1));
         let sw = GetSystemMetrics(SM_CXSCREEN);
-        let x = if vert() { side_x(w) } else { match k {
+        let x = if let Some(b) = bar {
+            if k == Kind::Start { (b.left + b.right - w) / 2 } else { b.right - w - sc(8) }
+        } else if vert() { side_x(w) } else { match k {
             Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
             _ => sw - w - sc(8),
@@ -1249,7 +1258,11 @@ pub fn toggle(k: Kind) {
         let class = wide("topbar_fly");
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
-        let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
+        let fy = if let Some(b) = bar {
+            anchored_y(b, h, at_top())
+        } else if vert() && k == Kind::Menu {
+            (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8))
+        } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         if k == Kind::Start {
@@ -1263,6 +1276,7 @@ pub fn toggle(k: Kind) {
         T0.set(now_ms());
         SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
         FH.set(hw);
+        BAR_ANCHOR.set(bar);
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
@@ -1362,7 +1376,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             SetCapture(FH.get());
             slide(a, x, rect);
         }
-        Act::WifiMore => toggle(Kind::Wifi),
+        Act::WifiMore => toggle_at(Kind::Wifi, BAR_ANCHOR.get()),
         Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
             0 => wifi_radio(WIFI.get() < 0),
@@ -1392,7 +1406,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     MItem::new(t!("Залипание клавиш", "Sticky keys", ja: "固定キー機能", pt: "Teclas de Aderência", zh: "粘滞键")).on(sticky).sep(),
                     MItem::new(t!("Фильтрация ввода", "Filter keys", ja: "フィルター キー機能", pt: "Teclas de Filtro", zh: "筛选键")).on(filter),
                 ];
-                menu(pt.x, None, items, move |i| match i {
+                menu_at(pt.x, BAR_ANCHOR.get(), None, items, move |i| match i {
                     0 => keys(&[VK_LWIN, VK_CONTROL, VK_RETURN]),
                     1 => keys(if mag { &[VK_LWIN, VK_ESCAPE] } else { &[VK_LWIN, VK_OEM_PLUS] }),
                     2 => crate::quick::set_keys(false, !sticky),
@@ -1565,7 +1579,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let old = SelectObject(dc, bmp);
     fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
     fill(dc, inset(cr, 1), pal().bg, sc(16));
-    winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
+    winrust_common::style::backdrop(dc, inset(cr, 1), scale());
     SetBkMode(dc, TRANSPARENT as i32);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
@@ -2139,6 +2153,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
 // ---------- window proc ----------
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    with_window_scale(Some(window_scale(hw)), || message(hw, msg, wp, lp))
+}
+
+unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
         return 0;
@@ -2150,6 +2168,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
         WM_PAINT => paint(hw, k),
+        WM_DPICHANGED => close_now(), // reopen at the anchor's new DPI rather than stretching the old layer
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
@@ -2182,7 +2201,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let (w, h) = (sc(size(k).0), sc(size(k).1));
                 // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
                 let (x, _) = FIN.get();
-                let y = pop_y(h);
+                let y = BAR_ANCHOR.get().map_or_else(|| pop_y(h), |bar| anchored_y(bar, h, at_top()));
                 FIN.set((x, y));
                 SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
@@ -2228,7 +2247,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 (Kind::Start, Some((_, Act::Power(2)))) => {
                     let mut at = POINT { x, y };
                     ClientToScreen(hw, &mut at);
-                    crate::restart_menu(if vert() { at.y } else { at.x });
+                    crate::restart_menu(if vert() { at.y } else { at.x }, BAR_ANCHOR.get());
                     return 0;
                 }
                 (Kind::Wifi, Some((_, Act::Net(_) | Act::NetOff))) if PASS.with_borrow(|p| p.is_none()) => {

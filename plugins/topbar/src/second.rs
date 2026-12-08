@@ -1,6 +1,6 @@
 //! topbar: a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock, and the
 //! tray icons chosen for that monitor (#305). The system group stays on the primary one.
-//! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips,
+//! shortcut: always horizontal (a side bar or the dock is a plain strip here), no tooltips,
 //! previews or app menus; a button with several windows steps through them.
 use super::*;
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
@@ -52,8 +52,8 @@ pub unsafe fn others() -> Vec<[i32; 4]> {
     v
 }
 
-fn height() -> i32 {
-    if vert() { sc(BAR_H) } else { bar_h() }
+unsafe fn height(hwnd: HWND) -> i32 {
+    with_window_scale(Some(window_scale(hwnd)), || if vert() { sc(BAR_H) } else { bar_h() })
 }
 
 /// The bar's rectangle on a monitor.
@@ -79,9 +79,10 @@ pub(crate) unsafe fn sync() {
     }
     for (w, m) in bars() {
         apply_opacity(w);
-        let b = bar_rect(m, height(), at_top());
+        let height = height(w);
+        let b = bar_rect(m, height, at_top());
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
-        set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())));
+        set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height }, at_top())));
         InvalidateRect(w, null(), 0);
     }
     update(BAR.load(Relaxed) as HWND);
@@ -98,7 +99,7 @@ pub(crate) unsafe fn update(main: HWND) {
     GetCursorPos(&mut pt);
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
-        let b = bar_rect(m, height(), at_top());
+        let b = bar_rect(m, height(w), at_top());
         let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
         let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
         let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
@@ -199,7 +200,7 @@ unsafe fn choose(hwnd: HWND) {
     let head = (null_mut(), "\u{E7F4}", t!("Значки на этом мониторе", "Icons on this monitor", ja: "このモニターのアイコン", pt: "Ícones neste monitor", zh: "此显示器上的图标").to_string(), t!("Нажмите, чтобы показать или убрать", "Click to show or hide", ja: "クリックで表示 / 非表示", pt: "Clique para mostrar ou ocultar", zh: "点击显示或隐藏").to_string());
     let mut b: RECT = zeroed();
     GetWindowRect(hwnd, &mut b);
-    fly::menu((b.left + b.right) / 2, Some(head), items, move |i| {
+    fly::menu_at((b.left + b.right) / 2, Some(b), Some(head), items, move |i| {
         if let Some((key, _)) = all.get(i) {
             let new = flipped(&kept_file(), monitor, key);
             let _ = std::fs::write(tray_file(), &new);
@@ -207,7 +208,6 @@ unsafe fn choose(hwnd: HWND) {
             invalidate();
         }
     });
-    fly::move_to_bar(fly::Kind::Menu, b, at_top());
 }
 
 /// The BTNS indices this bar shows, Start first.
@@ -298,7 +298,7 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic };
             let isz = icon_px().min(bw - sc(6));
             if !ic.is_null() {
-                DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                icon_art::draw(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz);
             }
             if !away && !b.wins.is_empty() {
                 let pw = if act { sc(18) } else { sc(6) };
@@ -323,7 +323,7 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, pal().hover, sc(8));
             }
             let s = sc(16);
-            DrawIconEx(dc, r.left + (sc(TRAY_W) - s) / 2, mid - s / 2, t[i].icon, s, s, 0, null_mut(), DI_NORMAL);
+            icon_art::draw(dc, r.left + (sc(TRAY_W) - s) / 2, mid - s / 2, t[i].icon, s);
         }
     });
 
@@ -333,9 +333,9 @@ unsafe fn paint(hwnd: HWND) {
     }
     let (tm, dt) = clock_texts();
     SelectObject(dc, f_bold);
-    text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
+    bar_label(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
-    text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    bar_label(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -347,10 +347,9 @@ unsafe fn paint(hwnd: HWND) {
 
 /// Start and the calendar open next to this bar instead of the primary one.
 unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
-    fly::toggle_click(kind);
     let mut b: RECT = zeroed();
     GetWindowRect(hwnd, &mut b);
-    fly::move_to_bar(kind, b, at_top());
+    fly::click_at(kind, Some(b));
 }
 
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
@@ -392,9 +391,17 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    with_window_scale(Some(window_scale(hwnd)), || message(hwnd, msg, wp, lp))
+}
+
+unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xffff) as i16 as i32;
     match msg {
         WM_PAINT => paint(hwnd),
+        WM_DPICHANGED => {
+            let main = BAR.load(Relaxed) as HWND;
+            if !main.is_null() { PostMessageW(main, DPI_LAYOUT, 0, 0); }
+        }
         WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
