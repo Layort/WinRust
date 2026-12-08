@@ -191,6 +191,24 @@ fn tray_x(width: i32, n: usize, k: usize) -> i32 {
     width - clock_w() - (n as i32 + 1 - k as i32) * sc(TRAY_W)
 }
 
+fn tray_icon_bounds(client: RECT, count: usize, slot: usize) -> RECT {
+    let size = sc(16);
+    let left = tray_x(client.right, count, slot + 1) + (sc(TRAY_W) - size) / 2;
+    let top = client.bottom / 2 - size / 2;
+    RECT { left, top, right: left + size, bottom: top + size }
+}
+
+pub(super) unsafe fn tray_icon_rects(index: usize) -> Vec<(HWND, RECT)> {
+    bars().into_iter().filter_map(|(window, _)| {
+        if IsWindowVisible(window) == 0 { return None; }
+        let shown = icons(window);
+        let slot = shown.iter().position(|&i| i == index)?;
+        let mut client = RECT::default();
+        (GetClientRect(window, &mut client) != 0)
+            .then_some((window, tray_icon_bounds(client, shown.len(), slot)))
+    }).collect()
+}
+
 unsafe fn choose(hwnd: HWND) {
     let monitor = monitor_of(hwnd);
     let keys = kept(&kept_file(), monitor);
@@ -322,8 +340,9 @@ unsafe fn paint(hwnd: HWND) {
             if hot == TAPP + k as i32 {
                 fill(dc, r, pal().hover, sc(8));
             }
-            let s = sc(16);
-            DrawIconEx(dc, r.left + (sc(TRAY_W) - s) / 2, mid - s / 2, t[i].icon, s, s, 0, null_mut(), DI_NORMAL);
+            let bounds = tray_icon_bounds(cr, kept.len(), k);
+            let size = bounds.right - bounds.left;
+            DrawIconEx(dc, bounds.left, bounds.top, t[i].icon, size, size, 0, null_mut(), DI_NORMAL);
         }
     });
 
