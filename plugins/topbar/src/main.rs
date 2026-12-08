@@ -288,6 +288,7 @@ thread_local! {
     static TAPPS: RefCell<Vec<TIcon>> = const { RefCell::new(Vec::new()) };
     static SHOWN: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; // tray icons kept on the bar (by exe); None = none: every tray icon lives in the chevron flyout
     static TRAYFLY: Cell<HWND> = const { Cell::new(null_mut()) };
+    static TRAY_MENU_OWNER: Cell<u32> = const { Cell::new(0) };
     static TF_ANIM: Cell<(u64, i32, i32)> = const { Cell::new((0, 0, 0)) }; // tray flyout: when it opened, its final x, y
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
@@ -378,10 +379,10 @@ fn fly_size() -> (usize, i32, i32) {
 unsafe fn fly_toggle() {
     let w = TRAYFLY.get();
     if IsWindowVisible(w) != 0 {
-        ShowWindow(w, SW_HIDE);
-        InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+        hide_tray_flyout(w);
         return;
     }
+    TRAY_MENU_OWNER.set(0);
     let (_, fw, fh) = fly_size();
     FHOT.set(-1);
     let scr = GetSystemMetrics(SM_CXSCREEN);
@@ -394,7 +395,25 @@ unsafe fn fly_toggle() {
     SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
     InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
     SetTimer(w, 1, 15, None);
-    SetForegroundWindow(w); // so that WM_ACTIVATE tells us when the user clicks elsewhere
+    SetForegroundWindow(w); // Escape dismisses the panel while it has focus
+}
+
+unsafe fn hide_tray_flyout(window: HWND) {
+    TRAY_MENU_OWNER.set(0);
+    KillTimer(window, 1);
+    ShowWindow(window, SW_HIDE);
+    let bar = BAR.load(Relaxed) as HWND;
+    if !bar.is_null() {
+        InvalidateRect(bar, null(), 0); // the bar's chevron turns with it
+    }
+}
+
+unsafe fn tray_foreground_changed(window: HWND, pid: u32) {
+    let flyout = TRAYFLY.get();
+    if !window.is_null() && window != flyout && IsWindowVisible(flyout) != 0
+        && (pid == 0 || pid != TRAY_MENU_OWNER.get()) {
+        hide_tray_flyout(flyout);
+    }
 }
 
 /// How far the tray flyout still is from its place at opening progress `e` (0..1): it rises toward the bar's far side.
@@ -487,16 +506,17 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     toggle_shown(&key);
                     InvalidateRect(hwnd, null(), 0);
                 } else {
-                    ShowWindow(hwnd, SW_HIDE);
-                    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(t.0, &mut pid);
+                    // The app may bring up its own menu as soon as it receives the click.
+                    TRAY_MENU_OWNER.set(pid);
                     tray_click(t, msg == WM_LBUTTONDOWN);
                 }
             }
             0
         }
-        WM_ACTIVATE if wp & 0xffff == 0 => {
-            ShowWindow(hwnd, SW_HIDE);
-            InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+        WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+            hide_tray_flyout(hwnd);
             0
         }
         WM_TIMER => {
@@ -511,6 +531,51 @@ unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tray_flyout_tests {
+    use super::*;
+
+    #[test]
+    fn overflow_stays_open_for_icon_clicks_and_the_apps_menu() {
+        use super::*;
+
+        unsafe {
+            let create = || CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
+                WS_POPUP | WS_VISIBLE, -28000, -26000, 96, 96, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            let flyout = create();
+            let owner = create();
+            assert!(!flyout.is_null() && !owner.is_null());
+            TRAYFLY.set(flyout);
+            const CALLBACK: u32 = WM_APP + 16;
+            TAPPS.set(vec![TIcon { hwnd: owner, uid: 7, guid: [0; 16], icon: null_mut(), cb: CALLBACK,
+                ver: 0, hidden: false, tip: String::new(), key: "tray-test".into() }]);
+            let at = (sc(18) << 16 | sc(18)) as LPARAM;
+            for (click, release) in [(WM_LBUTTONDOWN, WM_LBUTTONUP), (WM_RBUTTONDOWN, WM_RBUTTONUP)] {
+                fly_proc(flyout, click, 0, at);
+                assert_ne!(IsWindowVisible(flyout), 0);
+                let mut message = MSG::default();
+                assert_ne!(PeekMessageW(&mut message, owner, CALLBACK, CALLBACK, PM_REMOVE), 0);
+                assert_eq!(message.lParam as u32, click);
+                assert_ne!(PeekMessageW(&mut message, owner, CALLBACK, CALLBACK, PM_REMOVE), 0);
+                assert_eq!(message.lParam as u32, release);
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(owner, &mut pid);
+            tray_foreground_changed(owner, pid);
+            assert_ne!(IsWindowVisible(flyout), 0);
+            tray_foreground_changed(owner, 0); // a foreground change outside the app's menu
+            assert_eq!(IsWindowVisible(flyout), 0);
+            ShowWindow(flyout, SW_SHOWNA);
+            fly_proc(flyout, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            assert_eq!(IsWindowVisible(flyout), 0);
+            TAPPS.set(Vec::new());
+            TRAYFLY.set(null_mut());
+            DestroyWindow(owner);
+            DestroyWindow(flyout);
+        }
     }
 }
 
@@ -2489,6 +2554,10 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let top = || GetAncestor(w, GA_PARENT) == GetDesktopWindow();
     let relevant = match ev {
         0x0003 => {
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            if w == GetForegroundWindow() { tray_foreground_changed(w, pid); }
+            if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() { return; }
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
             true
         }
@@ -4102,9 +4171,11 @@ fn main() {
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
         SetTimer(hwnd, 3, 250, None); // fullscreen watch
         windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x000A, 0x000B, null_mut(), Some(snap_proc), 0, 0, 0); // EVENT_SYSTEM_MOVESIZESTART..END
-        // foreground, minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
+        // Foreground includes our own popups, so opening Start or another panel dismisses the tray.
+        windows_sys::Win32::UI::Accessibility::SetWinEventHook(0x0003, 0x0003, null_mut(), Some(win_event), 0, 0, 0);
+        // Minimize start/end, create..hide, name, cloaked/uncloaked (2 = WINEVENT_SKIPOWNPROCESS). Not
         // LOCATIONCHANGE: it fires for every caret and cursor move; a fullscreen switch comes as ABN_FULLSCREENAPP and the 1 s tick
-        for (a, b) in [(0x0003, 0x0003), (0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
+        for (a, b) in [(0x0016, 0x0017), (0x8000, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018)] {
             windows_sys::Win32::UI::Accessibility::SetWinEventHook(a, b, null_mut(), Some(win_event), 0, 0, 2);
         }
         thread::spawn(|| {
