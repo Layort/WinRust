@@ -1251,6 +1251,7 @@ pub fn toggle(k: Kind) {
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        if hw.is_null() { return; }
         SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
@@ -1265,6 +1266,10 @@ pub fn toggle(k: Kind) {
         FH.set(hw);
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
+        if k == Kind::Start {
+            // The fade changes only opacity and position. Draw Start before it begins.
+            RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+        }
         force_fg(hw);
         SetTimer(hw, 1, 1000, None);
         SetTimer(hw, 3, 15, None);
@@ -2395,7 +2400,7 @@ mod group_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{flip_layout, score, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
+    use super::{flip_layout, score, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, GetUpdateRect, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
 
     #[test]
     fn layout_flip_both_ways() {
@@ -2413,6 +2418,7 @@ mod tests {
             init(GetModuleHandleW(null()));
             toggle(Kind::Start);
             assert!(is_open(Kind::Start), "the first press opens Start");
+            assert_eq!(GetUpdateRect(FH.get(), null_mut(), 0), 0, "Start paints before returning to the message loop");
             toggle(Kind::Start);
             assert!(!is_open(Kind::Start), "the second press closes it");
             toggle(Kind::Start);
