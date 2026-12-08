@@ -1,10 +1,10 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
+    sync::atomic::{AtomicIsize, Ordering::Relaxed},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,7 +108,10 @@ fn phy_name(t: i32) -> &'static str {
 
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
-static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
+const READS_READY: u32 = WM_APP + 1;
+const WIFI_CHANGED: u32 = WM_APP + 2;
+const BRIGHTNESS_CHANGED: u32 = WM_APP + 3;
+static READ_TARGET: AtomicIsize = AtomicIsize::new(0);
 const ROWS: usize = 10;
 /// The app list starts under the store banner, or in its place (#352).
 fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
@@ -120,6 +123,9 @@ thread_local! {
     static CAL: Cell<(i32, i32)> = const { Cell::new((2026, 1)) };
     static NETS: RefCell<Vec<Net>> = const { RefCell::new(Vec::new()) };
     static CONN: RefCell<Option<Conn>> = const { RefCell::new(None) };
+    static NO_ACCESS: Cell<bool> = const { Cell::new(false) };
+    static NET_READY: Cell<bool> = const { Cell::new(false) };
+    static BRIGHT: Cell<i32> = const { Cell::new(-1) }; // -1 = no controllable display
     static PASS: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
     static NOTE: RefCell<String> = const { RefCell::new(String::new()) };
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
@@ -134,9 +140,133 @@ thread_local! {
     static MENU_X: Cell<i32> = const { Cell::new(0) };
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
+    static FIN_TOP: Cell<bool> = const { Cell::new(false) }; // fixed top rather than fixed bottom on resize
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
+    static READ_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static SCAN_NETWORKS: Cell<bool> = const { Cell::new(false) };
+    static NET_READ: RefCell<ReadSlot<NetworkSnapshot>> = const { RefCell::new(ReadSlot::new()) };
+    static QUICK_READ: RefCell<ReadSlot<QuickState>> = const { RefCell::new(ReadSlot::new()) };
+    static BRIGHT_READ: RefCell<ReadSlot<i32>> = const { RefCell::new(ReadSlot::new()) };
+    static QUICK_CACHE: Cell<QuickState> = const { Cell::new(QuickState { access: false, saver: false, night_light: None }) };
+}
+
+/// One in-flight query per data source. Opening again or polling while it runs coalesces
+/// into one pending read; the UI alone applies replies.
+struct ReadSlot<T> {
+    requested: bool,
+    revision: u64,
+    job: Option<ReadJob<T>>,
+}
+
+struct ReadJob<T> {
+    generation: u64,
+    revision: u64,
+    rx: mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> ReadSlot<T> {
+    const fn new() -> Self {
+        Self { requested: false, revision: 0, job: None }
+    }
+
+    fn invalidate(&mut self) {
+        self.revision += 1;
+    }
+
+    fn take(&mut self, generation: u64) -> Option<T> {
+        let job = self.job.as_ref()?;
+        let reply = job.rx.try_recv();
+        if matches!(reply, Err(mpsc::TryRecvError::Empty)) {
+            return None;
+        }
+        let current = job.generation == generation && job.revision == self.revision;
+        self.job = None;
+        if current { reply.ok() } else { None }
+    }
+
+    fn start(&mut self, generation: u64, read: impl FnOnce() -> T + Send + 'static) -> bool {
+        if self.job.is_some() || !self.requested {
+            return false;
+        }
+        self.requested = false;
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(ReadJob { generation, revision: self.revision, rx });
+        thread::spawn(move || {
+            if tx.send(read()).is_ok() {
+                wake_reads(READS_READY);
+            }
+        });
+        true
+    }
+}
+
+fn wake_reads(msg: u32) {
+    let hw = READ_TARGET.load(Relaxed) as HWND;
+    if !hw.is_null() {
+        unsafe { PostMessageW(hw, msg, 0, 0); }
+    }
+}
+
+fn quick_changed() {
+    QUICK_READ.with_borrow_mut(|slot| {
+        slot.invalidate();
+        slot.requested = true;
+    });
+    wake_reads(READS_READY);
+}
+
+fn networks_changed() {
+    NET_READ.with_borrow_mut(|slot| {
+        slot.invalidate();
+        slot.requested = true;
+    });
+    wake_reads(READS_READY);
+}
+
+/// A radio operation has finished. Ask the current panel for a fresh list, never publish old data.
+pub(crate) fn wifi_changed() { wake_reads(WIFI_CHANGED); }
+
+unsafe fn deliver_reads(hw: HWND, k: Kind) {
+    let generation = READ_GENERATION.get();
+    let quick = QUICK_READ.with_borrow_mut(|slot| slot.take(generation));
+    let network = NET_READ.with_borrow_mut(|slot| slot.take(generation));
+    let bright = BRIGHT_READ.with_borrow_mut(|slot| slot.take(generation));
+    let mut redraw = false;
+    if k == Kind::Quick {
+        if let Some(s) = quick {
+            QUICK_CACHE.set(s);
+            redraw = true;
+        }
+        if let Some(v) = bright.filter(|_| DRAG.get() != 2) {
+            BRIGHT.set(v);
+            redraw = true;
+        }
+    }
+    if matches!(k, Kind::Quick | Kind::Wifi) && PASS.with_borrow(|p| p.is_none()) {
+        if let Some(n) = network {
+            apply_networks(n);
+            redraw = true;
+        }
+    }
+    if redraw {
+        resize_state_panel(hw, k);
+        InvalidateRect(hw, null(), 0);
+    }
+
+    if k == Kind::Quick {
+        QUICK_READ.with_borrow_mut(|slot| slot.start(generation, QuickState::read));
+        if DRAG.get() != 2 {
+            BRIGHT_READ.with_borrow_mut(|slot| slot.start(generation, read_brightness));
+        }
+    }
+    if matches!(k, Kind::Quick | Kind::Wifi) && PASS.with_borrow(|p| p.is_none()) {
+        let scan = SCAN_NETWORKS.get();
+        if NET_READ.with_borrow_mut(|slot| slot.start(generation, move || unsafe { read_nets(scan) })) {
+            SCAN_NETWORKS.set(false);
+        }
+    }
 }
 
 /// January..December in the UI language; Japanese and Chinese name the month by its number (see `month_title`).
@@ -495,18 +625,15 @@ fn lcd_io(code: u32, input: Option<[u8; 3]>) -> Option<[u8; 3]> {
     }
 }
 
-fn read_brightness() {
-    std::thread::spawn(|| {
-        let ac = unsafe {
-            let mut s: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = zeroed();
-            windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
-        };
-        let v = lcd_io(0x23_0498, None).map(|b| if ac { b[1] } else { b[2] } as i32).filter(|v| *v <= 100).or_else(|| {
-            // no answer from the driver: WMI (some panels only show up there)
-            crate::wmi::int(r"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness", "CurrentBrightness")
-        });
-        BRIGHT.store(v.unwrap_or(-1), Relaxed);
-    });
+fn read_brightness() -> i32 {
+    let ac = unsafe {
+        let mut s: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = zeroed();
+        windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus == 1
+    };
+    lcd_io(0x23_0498, None).map(|b| if ac { b[1] } else { b[2] } as i32).filter(|v| *v <= 100).or_else(|| {
+        // no answer from the driver: WMI (some panels only show up there)
+        crate::wmi::int(r"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness", "CurrentBrightness")
+    }).unwrap_or(-1)
 }
 
 fn set_brightness(v: i32) {
@@ -515,6 +642,7 @@ fn set_brightness(v: i32) {
         if lcd_io(0x23_049C, Some([3, b, b])).is_none() {
             crate::wmi::set_brightness(b);
         }
+        wake_reads(BRIGHTNESS_CHANGED);
     });
 }
 
@@ -546,16 +674,12 @@ unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &win
     Some(r)
 }
 
-/// The visible networks and the current connection of one adapter.
-/// Windows 11 24H2 hides the networks around while location access is off for desktop apps (#279).
-static NO_ACCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>) {
+/// The visible networks, current connection and location permission of one adapter (#279).
+unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<Conn>, bool) {
     {
         let mut out: Vec<Net> = Vec::new();
         let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
         let err = WlanGetAvailableNetworkList(h, g, 0, null(), &mut list);
-        NO_ACCESS.store(err == ERROR_ACCESS_DENIED, Relaxed);
         if err == 0 {
             let l = &*list;
             for i in 0..l.dwNumberOfItems as usize {
@@ -594,15 +718,24 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
                 None => out.insert(0, Net { ssid: c.ssid.clone(), q: c.q, secure: c.auth != 1, profile: Some(c.ssid.clone()), connected: true, auth: c.auth, g: *g }),
             }
         }
-        (out, conn)
+        (out, conn, err == ERROR_ACCESS_DENIED)
     }
 }
 
-unsafe fn read_nets() {
+struct NetworkSnapshot {
+    nets: Vec<Net>,
+    conn: Option<Conn>,
+    denied: bool,
+}
+
+unsafe fn read_nets(scan: bool) -> NetworkSnapshot {
     let mut nets: Vec<Net> = vec![];
     let mut conn: Option<Conn> = None;
+    let mut denied = false;
     for_each_wlan(|h, g| {
-        let (o, c) = read_one(h, g);
+        if scan { WlanScan(h, g, null(), null(), null()); }
+        let (o, c, blocked) = read_one(h, g);
+        denied |= blocked;
         for n in o {
             // one entry per network: the adapter that is connected to it, else the one with the better signal
             match nets.iter_mut().find(|x| x.ssid == n.ssid) {
@@ -617,8 +750,14 @@ unsafe fn read_nets() {
     });
     nets.sort_by_key(|n| (!n.connected, -n.q));
     nets.truncate(7);
-    NETS.set(nets);
-    CONN.set(conn);
+    NetworkSnapshot { nets, conn, denied }
+}
+
+unsafe fn apply_networks(n: NetworkSnapshot) {
+    NETS.set(n.nets);
+    CONN.set(n.conn);
+    NO_ACCESS.set(n.denied);
+    NET_READY.set(true);
     // the joining animation ends when the network shows up as connected, or gives up after 25 s
     let on = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
     if let Some((ssid, t0)) = CONNECTING.with_borrow(|c| c.clone()) {
@@ -635,6 +774,7 @@ unsafe fn read_nets() {
 unsafe fn start_connecting(ssid: &str) {
     CONNECTING.set(Some((ssid.to_string(), now_ms())));
     NOTE.set(String::new());
+    networks_changed();
 }
 
 /// Deletes the saved profile of `ssid` (Windows drops the connection if it is the current one).
@@ -644,7 +784,7 @@ unsafe fn forget(ssid: &str) {
     let mut ok = false;
     for_each_wlan(|h, g| ok |= WlanDeleteProfile(h, g, w.as_ptr(), null()) == 0);
     NOTE.set(if ok { tf!("Сеть «{ssid}» забыта", "Forgot “{ssid}”", ja: "「{ssid}」を削除しました", pt: "“{ssid}” esquecida", zh: "已忘记“{ssid}”") } else { tf!("Не удалось забыть «{ssid}»", "Could not forget “{ssid}”", ja: "「{ssid}」を削除できませんでした", pt: "Não foi possível esquecer “{ssid}”", zh: "无法忘记“{ssid}”") });
-    read_nets();
+    networks_changed();
 }
 
 unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
@@ -855,7 +995,7 @@ fn media_card(w: i32) -> RECT {
 }
 
 fn sliders() -> i32 {
-    if BRIGHT.load(Relaxed) >= 0 { 2 } else { 1 }
+    if BRIGHT.get() >= 0 { 2 } else { 1 }
 }
 
 const CTX_W: i32 = 196; // right-click menu width, logical px
@@ -914,7 +1054,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 v.push((RECT { left: x, top: mc.top + sc(10), right: x + sc(36), bottom: mc.bottom - sc(10) }, Act::Media(j)));
             }
             let mut y = SL_TOP;
-            if BRIGHT.load(Relaxed) >= 0 {
+            if BRIGHT.get() >= 0 {
                 v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
                 y += 44;
             }
@@ -1107,6 +1247,7 @@ pub fn context_menu(x: i32) {
 pub fn close() {
     let h = FH.replace(null_mut());
     FLY.set(None);
+    READ_TARGET.store(0, Relaxed);
     if h.is_null() {
         return;
     }
@@ -1133,6 +1274,11 @@ unsafe fn kill_ghost() {
     }
 }
 
+fn opening_opacity(now: u64) -> f32 {
+    let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 /// One frame of a flyout fade: opening rises up from the bar while fading in, closing fades out while sinking back down.
 unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
@@ -1146,12 +1292,11 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
-        let p = 1.0 - (1.0 - t).powi(3);
+        let p = opening_opacity(now);
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if t >= 1.0 {
+        if now.saturating_sub(T0.get()) >= 220 {
             KillTimer(hw, 3);
         }
     } else {
@@ -1195,7 +1340,34 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
     FIN.set((x, y));
+    FIN_TOP.set(top);
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+/// Preserve the monitor and the edge the flyout was attached to, including during its slide-in.
+unsafe fn resize_state_panel(hw: HWND, k: Kind) {
+    let (w, h) = (sc(size(k).0), sc(size(k).1));
+    let mut r: RECT = zeroed();
+    if GetClientRect(hw, &mut r) == 0 || (r.right, r.bottom) == (w, h) { return; }
+    let (x, y) = FIN.get();
+    let y = if FIN_TOP.get() { y } else { y + r.bottom - h };
+    FIN.set((x, y));
+    let offset = ((1.0 - opening_opacity(now_ms())) * sc(14) as f32) as i32;
+    SetWindowPos(hw, null_mut(), x, y + offset, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+}
+
+unsafe fn begin_state_reads(hw: HWND, k: Kind) {
+    if !matches!(k, Kind::Quick | Kind::Wifi) {
+        return;
+    }
+    READ_GENERATION.set(READ_GENERATION.get() + 1);
+    READ_TARGET.store(hw as isize, Relaxed);
+    SCAN_NETWORKS.set(k == Kind::Wifi);
+    NET_READ.with_borrow_mut(|slot| slot.requested = true);
+    QUICK_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Quick);
+    BRIGHT_READ.with_borrow_mut(|slot| slot.requested = k == Kind::Quick);
+    deliver_reads(hw, k);
 }
 
 pub fn toggle(k: Kind) {
@@ -1224,14 +1396,13 @@ pub fn toggle(k: Kind) {
         CAL.set((t.wYear as i32, t.wMonth as i32));
         match k {
             Kind::Wifi => {
-                for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-                read_nets();
+                // Until the first reply, do not offer an adapter/network from a previous opening.
+                NETS.set(Vec::new());
+                CONN.set(None);
+                NO_ACCESS.set(false);
+                NET_READY.set(false);
             }
-            Kind::Quick => {
-                read_brightness();
-                read_nets();
-                crate::quick::refresh();
-            }
+            Kind::Quick => crate::quick::refresh(),
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
@@ -1260,10 +1431,12 @@ pub fn toggle(k: Kind) {
             }
         }
         FIN.set((x, fy));
+        FIN_TOP.set(at_top());
         T0.set(now_ms());
         SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
         FH.set(hw);
         FLY.set(Some(k));
+        begin_state_reads(hw, k);
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
         SetTimer(hw, 1, 1000, None);
@@ -1278,12 +1451,13 @@ unsafe fn slide(a: Act, x: i32, rect: RECT) {
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
     } else {
-        BRIGHT.store(((f * 100.0) as i32).max(1), Relaxed);
+        BRIGHT.set(((f * 100.0) as i32).max(1));
     }
 }
 
 /// Wi-Fi radio on/off (the Wi-Fi tile), software radio of every adapter (first PHY of each).
 unsafe fn wifi_radio(on: bool) {
+    NET_READ.with_borrow_mut(ReadSlot::invalidate);
     crate::quick::set_wifi(on, move || unsafe { wifi_radio_wlan(on) });
 }
 
@@ -1358,6 +1532,9 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
 unsafe fn run_act(a: Act, rect: RECT, x: i32) {
     match a {
         Act::VolSlide | Act::BrightSlide => {
+            if a == Act::BrightSlide {
+                BRIGHT_READ.with_borrow_mut(ReadSlot::invalidate);
+            }
             DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
             SetCapture(FH.get());
             slide(a, x, rect);
@@ -1380,7 +1557,10 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     close();
                 }
             },
-            2 => crate::quick::set(true, !crate::quick::airplane().unwrap_or(false)),
+            2 => {
+                NET_READ.with_borrow_mut(ReadSlot::invalidate);
+                crate::quick::set(true, !crate::quick::airplane().unwrap_or(false));
+            }
             3 => {
                 let mut pt: POINT = zeroed();
                 GetCursorPos(&mut pt);
@@ -1399,7 +1579,10 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     _ => crate::quick::set_keys(true, !filter),
                 });
             }
-            4 => crate::quick::set_energy_saver(!crate::quick::energy_saver()),
+            4 => {
+                crate::quick::set_energy_saver(!crate::quick::energy_saver());
+                quick_changed();
+            }
             6 => match crate::quick::hotspot() {
                 Some(on) => crate::quick::set_hotspot(!on),
                 None => {
@@ -1412,6 +1595,8 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 if !crate::quick::set_night_light(!crate::quick::night_light().unwrap_or(false)) {
                     open(&wide("ms-settings:nightlight")); // no state of its own yet (never set up) or an unknown layout
                     close();
+                } else {
+                    quick_changed();
                 }
             }
             8 => {
@@ -1477,7 +1662,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         }
         Act::NetOff => {
             for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
+            CONNECTING.set(None);
             NOTE.set(t!("Отключено", "Disconnected", ja: "切断", pt: "Desconectado", zh: "已断开").into());
+            networks_changed();
         }
         Act::Ctx(j) => {
             let Some((ssid, ..)) = CTX.take() else { return };
@@ -1555,6 +1742,24 @@ fn inset(rc: RECT, d: i32) -> RECT {
     RECT { left: rc.left + d, top: rc.top + d, right: rc.right - d, bottom: rc.bottom - d }
 }
 
+#[derive(Clone, Copy)]
+struct QuickState {
+    access: bool,
+    saver: bool,
+    night_light: Option<bool>,
+}
+
+impl QuickState {
+    fn read() -> Self {
+        use crate::quick;
+        Self {
+            access: quick::accessibility_on(),
+            saver: quick::energy_saver(),
+            night_light: quick::night_light(),
+        }
+    }
+}
+
 unsafe fn paint(hw: HWND, k: Kind) {
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
@@ -1591,13 +1796,14 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 _ if NETS.with_borrow(|n| n.is_empty()) => t!("Выключен", "Off", ja: "オフ", pt: "Desligado", zh: "关").into(),
                 _ => t!("Не подключено", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").into(),
             };
-            let (bt, air, acc, eco) = (crate::quick::bluetooth(), crate::quick::airplane(), crate::quick::accessibility_on(), crate::quick::energy_saver());
+            let QuickState { access: acc, saver: eco, night_light: night } = QUICK_CACHE.get();
+            let (bt, air) = (crate::quick::bluetooth(), crate::quick::airplane());
             let onoff = |b: Option<bool>| match b {
                 Some(true) => t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "开").to_string(),
                 Some(false) => t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关").to_string(),
                 None => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无").to_string(),
             };
-            let (hot, night) = (crate::quick::hotspot(), crate::quick::night_light());
+            let hot = crate::quick::hotspot();
             let states = [q >= 0, bt == Some(true), air == Some(true), acc, eco, false, hot == Some(true), night == Some(true), false];
             let tiles = [
                 ("\u{E701}", "Wi‑Fi".to_string(), wsub),
@@ -1655,7 +1861,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let n = sliders();
             surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n), card, sc(18));
             let mut y = SL_TOP;
-            let b = BRIGHT.load(Relaxed);
+            let b = BRIGHT.get();
             if b >= 0 {
                 SelectObject(dc, f_glyph);
                 text(dc, "\u{E706}", r(24, y, 60, y + 40), mix(pal().dim, pal().text, 0.5), DT_CENTER);
@@ -1774,7 +1980,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let note = NOTE.with_borrow(|n| n.clone());
             let sub = if !note.is_empty() {
                 Some((note, pal().dim))
-            } else if NO_ACCESS.load(Relaxed) {
+            } else if !NET_READY.get() {
+                None
+            } else if NO_ACCESS.get() {
                 Some((t!("Список сетей: включите геолокацию в Windows", "Turn on Windows location to see networks", ja: "一覧には Windows の位置情報が必要です", pt: "Ative a localização para ver as redes", zh: "请开启 Windows 定位以查看网络").into(), pal().dim))
             } else {
                 match state {
@@ -1833,7 +2041,14 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 NETS.with_borrow(|nets| {
                     if nets.is_empty() {
                         SelectObject(dc, f_txt);
-                        text(dc, if on { t!("Рядом нет сетей", "No networks nearby", ja: "近くにネットワークがありません", pt: "Nenhuma rede por perto", zh: "附近没有网络") } else { t!("Включите Wi‑Fi, чтобы увидеть сети", "Turn Wi‑Fi on to see networks", ja: "ネットワークを表示するには Wi‑Fi をオンにしてください", pt: "Ative o Wi‑Fi para ver as redes", zh: "开启 Wi‑Fi 以查看网络") }, r(18, 70, w - 18, 110), pal().dim, DT_LEFT);
+                        let label = if !NET_READY.get() {
+                            t!("Поиск сетей…", "Looking for networks…", ja: "ネットワークを検索中…", pt: "Procurando redes…", zh: "正在查找网络…")
+                        } else if on {
+                            t!("Рядом нет сетей", "No networks nearby", ja: "近くにネットワークがありません", pt: "Nenhuma rede por perto", zh: "附近没有网络")
+                        } else {
+                            t!("Включите Wi‑Fi, чтобы увидеть сети", "Turn Wi‑Fi on to see networks", ja: "ネットワークを表示するには Wi‑Fi をオンにしてください", pt: "Ative o Wi‑Fi para ver as redes", zh: "开启 Wi‑Fi 以查看网络")
+                        };
+                        text(dc, label, r(18, 70, w - 18, 110), pal().dim, DT_LEFT);
                     }
                     if let Some(ly) = label {
                         SelectObject(dc, f_small);
@@ -2149,6 +2364,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
+        READS_READY => deliver_reads(hw, k),
+        WIFI_CHANGED if matches!(k, Kind::Quick | Kind::Wifi) => networks_changed(),
+        BRIGHTNESS_CHANGED if k == Kind::Quick => {
+            BRIGHT_READ.with_borrow_mut(|slot| {
+                slot.invalidate();
+                slot.requested = true;
+            });
+            deliver_reads(hw, k);
+        }
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
@@ -2177,15 +2401,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if k == Kind::Cal {
                 crate::notif::refresh();
             }
+            if k == Kind::Quick {
+                QUICK_READ.with_borrow_mut(|slot| slot.requested = true);
+            }
             if k == Kind::Wifi && PASS.with_borrow(|p| p.is_none()) {
-                read_nets();
-                let (w, h) = (sc(size(k).0), sc(size(k).1));
-                // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
-                let (x, _) = FIN.get();
-                let y = pop_y(h);
-                FIN.set((x, y));
-                SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+                NET_READ.with_borrow_mut(|slot| slot.requested = true);
+            }
+            if matches!(k, Kind::Quick | Kind::Wifi) {
+                deliver_reads(hw, k);
             }
             InvalidateRect(hw, null(), 0);
         }
@@ -2264,7 +2487,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if d != 0 {
                 ReleaseCapture();
                 if d == 2 {
-                    set_brightness(BRIGHT.load(Relaxed));
+                    set_brightness(BRIGHT.get());
                 }
             }
         }
@@ -2390,6 +2613,37 @@ mod group_tests {
         assert_eq!(super::grouped(&paths, vec![], ""), [0, 3, 4]); // a folder with one app has no row: the app is listed
         assert_eq!(super::grouped(&paths, vec![], "Git"), [0, 1, 2, 3, 4]);
         assert_eq!(super::grouped(&paths, vec![3], ""), [3, 0, 4]);
+    }
+}
+
+#[cfg(test)]
+mod state_read_tests {
+    use super::*;
+
+    #[test]
+    fn only_replies_for_this_opening_and_revision_are_accepted() {
+        let ready = |generation, revision| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(42).unwrap();
+            ReadSlot { job: Some(ReadJob { generation, revision, rx }), revision: 3, ..ReadSlot::new() }
+        };
+        assert_eq!(ready(6, 3).take(7), None);
+        assert_eq!(ready(7, 2).take(7), None);
+        assert_eq!(ready(7, 3).take(7), Some(42));
+    }
+
+    #[test]
+    fn a_refresh_can_wait_behind_an_in_flight_read() {
+        let (tx, rx) = mpsc::channel();
+        let mut slot = ReadSlot { job: Some(ReadJob { generation: 1, revision: 0, rx }), ..ReadSlot::new() };
+        slot.requested = true;
+        assert_eq!(slot.take(2), None); // the previous opening is still reading
+        assert!(!slot.start(2, || 9));
+        assert!(slot.requested);
+        tx.send(1).unwrap();
+        assert_eq!(slot.take(2), None); // old reply is discarded and frees the worker slot
+        assert!(slot.start(2, || 9));
+        assert!(!slot.requested);
     }
 }
 
