@@ -750,18 +750,6 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
             return BRUSH.get();
         }
-        WM_RBUTTONUP => {
-            // right click on a pinned folder: unpin it
-            if let Some(p) = nav_hit(y).and_then(nav_path).filter(|p| pins().contains(p)) {
-                let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, 1, w(t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定")).as_ptr());
-                let mut pt: POINT = std::mem::zeroed();
-                GetCursorPos(&mut pt);
-                let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
-                DestroyMenu(menu);
-                if id == 1 { toggle_pin(&p); }
-            }
-        }
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     0
@@ -774,6 +762,7 @@ pub const NAV_W: i32 = 232;
 const NAV_ROW: i32 = 34;
 const NAV_HEAD: i32 = 32;
 
+#[derive(PartialEq)]
 struct NavItem { title: String, path: PathBuf, glyph: &'static str, cap: Option<(u64, u64)> } // empty path = section heading; cap = (free, total) bytes of a drive
 
 const NAV_DRIVE: i32 = 52; // a drive row also shows how full it is
@@ -787,25 +776,54 @@ thread_local! {
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
     static NAVSCROLL: Cell<i32> = const { Cell::new(0) }; // px the pane is scrolled down (many drives, #326)
+    static KNOWN_FOLDERS: std::cell::OnceCell<Vec<pins::KnownFolder>> = const { std::cell::OnceCell::new() };
+    static PIN_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Folders the user pinned to Quick access: %APPDATA%\WinRust\rust-explorer-pins.txt, one path per line.
-fn pins_file() -> Option<PathBuf> { env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WinRust").join("rust-explorer-pins.txt")) }
+const FIRST_PIN: usize = 2; // after the Quick access heading and Home
 
-pub fn pins() -> Vec<PathBuf> {
-    pins_file().and_then(|f| fs::read_to_string(f).ok()).map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default()
+fn pin_rows() -> Vec<NavItem> {
+    KNOWN_FOLDERS.with(|cell| {
+        let folders = cell.get_or_init(pins::known_folders);
+        pins::load(folders).into_iter().map(|path| {
+            let known = folders.iter().find(|f| pins::same_path(&f.path, &path));
+            let (title, glyph) = match known {
+                Some(f) => (f.label.into(), f.glyph),
+                None => (path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(), "\u{E718}"),
+            };
+            NavItem { title, path, glyph, cap: None }
+        }).collect()
+    })
 }
 
-/// Pins `p` (or unpins it when already pinned) and rebuilds the left pane.
-pub fn toggle_pin(p: &Path) {
-    let mut v = pins();
-    if let Some(i) = v.iter().position(|x| x == p) { v.remove(i); } else { v.push(p.to_path_buf()); }
-    if let Some(f) = pins_file() {
-        if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
-        let _ = fs::write(f, v.iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n"));
+pub fn pin_action(path: &Path) -> Option<pins::Action> {
+    KNOWN_FOLDERS.with(|cell| {
+        let folders = cell.get_or_init(pins::known_folders);
+        pins::Action::for_path(path, &pins::load(folders))
+    })
+}
+
+pub fn save_pin(path: &Path, action: pins::Action) -> std::io::Result<()> {
+    KNOWN_FOLDERS.with(|cell| pins::edit(path, action, cell.get_or_init(pins::known_folders)))
+}
+
+/// Update pins without rescanning the drives and portable devices.
+pub fn nav_refresh_pins() {
+    if NAVWND.get() == 0 { return; }
+    let rows = pin_rows();
+    let changed = NAV.with_borrow_mut(|nav| {
+        let range = FIRST_PIN..FIRST_PIN + PIN_COUNT.get();
+        let Some(old) = nav.get(range.clone()) else { return false; };
+        if old == rows { return false; }
+        PIN_COUNT.set(rows.len());
+        nav.splice(range, rows);
+        true
+    });
+    if changed {
+        NAVHOT.set(-1);
+        unsafe { nav_scroll(NAVWND.get() as HWND, 0); }
+        nav_dirty();
     }
-    let h = NAVWND.get() as HWND;
-    if !h.is_null() { nav_init(h); nav_dirty(); }
 }
 
 /// Reads the drives again: one was plugged in or removed (#186).
@@ -847,26 +865,13 @@ pub fn nav_init(h: HWND) {
     let home = PathBuf::from(env::var_os("USERPROFILE").unwrap_or_default());
     let head = |lbl: &str| NavItem { title: lbl.into(), path: PathBuf::new(), glyph: "", cap: None };
     let mut v = vec![head(t!("Быстрый доступ", "Quick access", ja: "クイック アクセス", pt: "Acesso rápido", zh: "快速访问")), NavItem { title: t!("Главная", "Home", ja: "ホーム", pt: "Início", zh: "主页").into(), path: home.clone(), glyph: "\u{E80F}", cap: None }];
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
-    let known = [
-        (t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de Trabalho", zh: "桌面"), &FOLDERID_Desktop, "\u{E7F4}"),
-        (t!("Загрузки", "Downloads", ja: "ダウンロード", pt: "Downloads", zh: "下载"), &FOLDERID_Downloads, "\u{E896}"),
-        (t!("Документы", "Documents", ja: "ドキュメント", pt: "Documentos", zh: "文档"), &FOLDERID_Documents, "\u{E8A5}"),
-        (t!("Изображения", "Pictures", ja: "ピクチャ", pt: "Imagens", zh: "图片"), &FOLDERID_Pictures, "\u{E91B}"),
-        (t!("Музыка", "Music", ja: "ミュージック", pt: "Música", zh: "音乐"), &FOLDERID_Music, "\u{E8D6}"),
-        (t!("Видео", "Videos", ja: "ビデオ", pt: "Vídeos", zh: "视频"), &FOLDERID_Videos, "\u{E714}"),
-    ];
-    for (lbl, id, g) in known {
-        let Some(p) = crate::sh::known_dir(id).filter(|p| p.is_dir()) else { continue };
-        v.push(NavItem { title: lbl.into(), path: p, glyph: g, cap: None });
-    }
+    let rows = pin_rows();
+    let pin_count = rows.len();
+    v.extend(rows);
     if let Some(p) = env::var_os("OneDrive").map(PathBuf::from).filter(|p| p.is_dir()) {
         v.push(NavItem { title: "OneDrive".into(), path: p, glyph: "\u{E753}", cap: None });
     }
     v.push(NavItem { title: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), path: PathBuf::from(crate::BIN), glyph: "\u{E74D}", cap: None });
-    for p in pins() {
-        if p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None }); }
-    }
     v.push(head(t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑")));
     unsafe {
         use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
@@ -899,9 +904,8 @@ pub fn nav_init(h: HWND) {
         v.push(NavItem { title: crate::sh::PORTABLE.into(), path: PathBuf::from(crate::sh::PORTABLE), glyph: "\u{E8EA}", cap: None }); // cell phone glyph
     }
     NAV.with_borrow_mut(|n| *n = v);
+    PIN_COUNT.set(pin_count);
 }
-
-pub fn nav_wnd() -> HWND { NAVWND.get() as HWND }
 
 pub fn nav_path(i: usize) -> Option<PathBuf> {
     NAV.with_borrow(|n| n.get(i).map(|x| x.path.clone()).filter(|p| !p.as_os_str().is_empty()))
@@ -1032,7 +1036,11 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         // one wheel notch (120) = two rows
         WM_MOUSEWHEEL => nav_scroll(h, -i32::from((wp >> 16) as u16 as i16) * sc(NAV_ROW * 2) / 120),
         WM_RBUTTONUP => {
-            if let Some(i) = nav_hit(y) { PostMessageW(GetParent(h), WM_UI, 22, i as isize); }
+            if let Some((i, path)) = nav_at(y) {
+                let mut at = POINT { x: (lp & 0xFFFF) as i16 as i32, y };
+                ClientToScreen(h, &mut at);
+                crate::nav_menu(GetParent(h), path, (FIRST_PIN..FIRST_PIN + PIN_COUNT.get()).contains(&i), at);
+            }
         }
         WM_LBUTTONDOWN => {
             if let Some(i) = nav_hit(y) {

@@ -29,6 +29,7 @@ mod menu; // the folder's own menu, painted in our colours
 mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod pins;
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 
 static DESKTOP: AtomicBool = AtomicBool::new(false);
@@ -579,7 +580,7 @@ fn open_code(what: &Path) {
 }
 
 /// The shell menu for the selection, with our "Compress to ZIP" / "Extract here" on top.
-fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
+fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if zipx::split_zip(dir).is_some() { return zip_menu(h, paths); }
     let mut extra = vec![
         (MENU_CMD, t!("Открыть командную строку здесь", "Open cmd here", ja: "ここでコマンド プロンプトを開く", pt: "Abrir cmd aqui", zh: "在此处打开命令提示符")),
@@ -594,15 +595,17 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
     }
     // the shell menu has no Rename here (it needs the shell's own folder view to answer it): the same edit box as F2
     if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名"))); }
-    if let [p] = paths { if p.is_dir() { extra.push((MENU_PIN, if ui::pins().contains(p) { t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定") } else { t!("Закрепить в быстром доступе", "Pin to Quick access", ja: "クイック アクセスにピン留め", pt: "Fixar no Acesso rápido", zh: "固定到快速访问") })); } }
-    let picked = sh::show(h, paths, if jobs::busy() || paths.iter().any(sh::is_portable) { &[] } else { &extra }).ok().flatten();
+    let pin = match paths { [path] => ui::pin_action(path), _ => None };
+    if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
+    let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
+    let picked = sh::show(h, paths, extra, at.filter(|_| extra.iter().any(|&(id, _)| id == MENU_PIN))).ok().flatten();
     match picked {
         Some(MENU_CMD) => open_cmd(here),
         Some(MENU_TERM) => open_term(here),
         Some(MENU_CMD_ADMIN) => open_admin(h, here, false),
         Some(MENU_PS_ADMIN) => open_admin(h, here, true),
         Some(MENU_CODE) => open_code(&paths[0]),
-        Some(MENU_PIN) => ui::toggle_pin(&paths[0]),
+        Some(MENU_PIN) => { if let Some(action) = pin { edit_pin(h, &paths[0], action); } }
         Some(MENU_RENAME) => unsafe {
             let (list, ..) = selected();
             let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
@@ -618,6 +621,34 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
         }
         Some(MENU_EXTRACT) => _ = jobs::extract(h as isize, paths.to_vec(), dir.to_path_buf()),
         _ => reload(h),
+    }
+}
+
+fn edit_pin(h: HWND, path: &Path, action: pins::Action) {
+    if let Err(e) = ui::save_pin(path, action) {
+        warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", e));
+        return;
+    }
+    ui::nav_refresh_pins();
+    let message = pins::changed_msg();
+    if message != 0 { unsafe { PostMessageW(HWND_BROADCAST, message, h as usize, 0); } }
+}
+
+fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
+    if sh::is_portable(&path) { return; }
+    let extra = [(MENU_PIN, pins::Action::Unpin.label())];
+    match sh::show(h, std::slice::from_ref(&path), if pinned_row { &extra } else { &[] }, pinned_row.then_some(at)) {
+        Ok(Some(MENU_PIN)) => edit_pin(h, &path, pins::Action::Unpin),
+        Ok(None) => ui::nav_refresh(), // e.g. a drive was ejected
+        Err(_) if pinned_row => unsafe {
+            // The Shell may not have a menu for a disconnected folder. Its shortcut can still be removed.
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, MENU_PIN as usize, w(pins::Action::Unpin.label()).as_ptr());
+            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, h, ptr::null());
+            DestroyMenu(menu);
+            if picked == MENU_PIN as i32 { edit_pin(h, &path, pins::Action::Unpin); }
+        },
+        _ => {}
     }
 }
 
@@ -1577,6 +1608,23 @@ mod sh {
         unsafe { strip(menu, &name) };
     }
 
+    /// Replace the Shell's Home pin verbs without changing its other command IDs.
+    fn hide_shell_pins(cm: &IContextMenu, menu: HMENU) {
+        unsafe {
+            for pos in (0..GetMenuItemCount(Some(menu)).max(0)).rev() {
+                let id = GetMenuItemID(menu, pos);
+                if !(1..=0x7FFF).contains(&id) { continue; }
+                let mut verb = [0u16; 64];
+                if cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_err() { continue; }
+                let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
+                let verb = String::from_utf16_lossy(&verb[..end]);
+                if verb.eq_ignore_ascii_case("pintohome") || verb.eq_ignore_ascii_case("unpinfromhome") {
+                    let _ = DeleteMenu(menu, pos as u32, MF_BYPOSITION);
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
         unsafe { (*(lp.0 as *mut Vec<isize>)).push(h.0 as isize); }
         TRUE
@@ -1613,15 +1661,24 @@ mod sh {
         });
     }
 
-    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)]) -> Result<Option<u32>> {
+    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>) -> Result<Option<u32>> {
         unsafe {
             let hwnd = HWND(h);
+            let pt = match at {
+                Some(at) => POINT { x: at.x, y: at.y },
+                None => {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt)?;
+                    pt
+                }
+            };
             let cm: IContextMenu = ui(hwnd, paths)?;
             let menu = CreatePopupMenu()?;
             // Shift: the extended verbs like in Explorer, "Copy as path" among them (#239)
             let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0; // VK_SHIFT
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, if shift { CMF_NORMAL | CMF_EXTENDEDVERBS } else { CMF_NORMAL }).ok()?;
             hide_system_zip(&cm, menu);
+            if extra.iter().any(|&(id, _)| id == super::MENU_PIN) { hide_shell_pins(&cm, menu); }
             if !extra.is_empty() {
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
                 for (id, text) in extra.iter().rev() {
@@ -1630,8 +1687,6 @@ mod sh {
                 }
             }
             CM2.set(cm.cast::<IContextMenu2>().ok());
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt)?;
             let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
             CM2.set(None);
             if extra.iter().any(|e| e.0 as i32 == id) {
@@ -2227,6 +2282,13 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 
 unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if !desk() && m != WM_NULL && m == pins::changed_msg() {
+            if wp != h as usize { ui::nav_refresh_pins(); }
+            return 0;
+        }
+        if !desk() && m == WM_ACTIVATE && (wp & 0xffff) != WA_INACTIVE as usize {
+            ui::nav_refresh_pins();
+        }
         if m == winrust_common::style::msg() {
             // the topbar switched the WinRust style: take it now (the desktop's list keeps its see-through colours)
             winrust_common::style::reload();
@@ -2296,7 +2358,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 if desk() {
                     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
                     let mut dirs: Vec<PathBuf> = [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos].iter().filter_map(|id| sh::known_dir(id)).collect();
-                    dirs.extend(ui::pins());
+                    dirs.extend(pins::load(&[]));
                     shellwin::register_resident(&dirs);
                 } else {
                     shellwin::navigated(&cur_dir());
@@ -2394,7 +2456,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     20 => { if let Some(p) = ui::nav_path(lp as usize) { if is_bin(&p) { activate(h, p, true); } else { load(h, p); } } } // a folder in the left pane
                     23 => bg_menu(h), // the folder menu: a long list leaves no empty spot to right-click (#320)
                     21 => { if let Some(p) = ui::crumb_path(lp as usize) { load(h, p); } } // a part of the path in the address pill
-                    22 => { if let Some(p) = ui::nav_path(lp as usize).filter(|p| !sh::is_portable(p)) { let _ = sh::show(h, &[p], &[]); ui::nav_init(ui::nav_wnd()); ui::nav_dirty(); } } // right-click in the left pane: Eject etc.
                     _ => {}
                 }
                 0
@@ -2485,7 +2546,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                     NM_RCLICK if nm.hwndFrom == list => {
                         let (_, dir, paths) = selected();
-                        if !paths.is_empty() { item_menu(h, &dir, &paths); } else { bg_menu(h); }
+                        if !paths.is_empty() {
+                            let mut at = (*(lp as *const NMITEMACTIVATE)).ptAction;
+                            windows_sys::Win32::Graphics::Gdi::ClientToScreen(list, &mut at);
+                            item_menu(h, &dir, &paths, Some(at));
+                        } else { bg_menu(h); }
                         return 1; // else WM_CONTEXTMENU opens a second menu (#262)
                     }
                     LVN_COLUMNCLICK => {
@@ -2545,7 +2610,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 put(edit, EM_SETSEL, 0, -1);
                                 return 0;
                             }
-                            0x5D if !paths.is_empty() => item_menu(h, &dir, &paths),
+                            0x5D if !paths.is_empty() => item_menu(h, &dir, &paths, None),
                             0x43 | 0x58 if ctrl && !paths.is_empty() => { // from a zip: real files in the temp folder, and only a copy (nothing can be cut out of an archive)
                                 match real_paths(&paths) { Ok(p) => { let _ = sh::clip_set(h, &p, vk == 0x58 && !in_zip()); } Err(e) => warn(h, &e) }
                                 return 0;
@@ -2657,7 +2722,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // NM_RCLICK returns 1, so this only sees what it missed (#125, #359)
             WM_CONTEXTMENU if desk() => {
                 let (list, dir, paths) = selected();
-                if wp as HWND == list && !icons_hidden() && !paths.is_empty() { item_menu(h, &dir, &paths); } else { bg_menu(h); }
+                if wp as HWND == list && !icons_hidden() && !paths.is_empty() { item_menu(h, &dir, &paths, None); } else { bg_menu(h); }
                 0
             }
             WM_DESKCHANGED => { SetTimer(h, 8, 300, None); 0 } // debounce
