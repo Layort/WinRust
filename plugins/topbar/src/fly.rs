@@ -2269,13 +2269,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_MOUSEWHEEL => {
-            let up = (wp >> 16) as i16 > 0;
-            match k {
-                Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
-                _ => {}
+            if k == Kind::Start {
+                let up = (wp >> 16) as i16 > 0;
+                SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) });
+                InvalidateRect(hw, null(), 0);
             }
-            InvalidateRect(hw, null(), 0);
         }
         WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
@@ -2402,6 +2400,30 @@ mod tests {
         assert_eq!(flip_layout("сркщьу"), "chrome");
         assert_eq!(flip_layout("ntktuhfv"), "телеграм");
         assert_eq!(flip_layout("vs code"), "мы сщву");
+    }
+
+    #[test]
+    fn wheel_only_scrolls_the_start_flyout() {
+        use super::*;
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(), WS_POPUP | WS_VISIBLE, -32000, -32000, 100, 100, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!hwnd.is_null());
+            FH.set(hwnd);
+            FLY.set(Some(Kind::Quick));
+            SCROLL.set(2);
+            ValidateRect(hwnd, null());
+            proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
+            assert_eq!(SCROLL.get(), 2);
+            assert_eq!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+
+            FLY.set(Some(Kind::Start));
+            proc(hwnd, WM_MOUSEWHEEL, 120 << 16, 0);
+            assert_eq!(SCROLL.get(), 0);
+            assert_ne!(GetUpdateRect(hwnd, null_mut(), 0), 0);
+            FH.set(null_mut());
+            FLY.set(None);
+            DestroyWindow(hwnd);
+        }
     }
 
     /// The Win button always opens Start: a press right after a close is not dropped, and a state left saying "open" with no
